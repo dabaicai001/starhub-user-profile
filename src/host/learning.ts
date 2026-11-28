@@ -1,0 +1,109 @@
+import { createHash } from 'node:crypto'
+import { z } from 'zod'
+import type { UserMessage } from '@deepseek-ai/dsh-session'
+import { DIMENSIONS, MAX_TRAITS, normalizeTrait, traitText } from '../profile.ts'
+import type { Profile, Trait } from '../profile.ts'
+
+const explicitCue = /以后|今后|从现在起|从今天起|请记住|我的偏好|我(?:更喜欢|偏好|习惯|通常|平时|一直)|默认|每次|一直用|\b(?:going forward|from now on|remember that|always|by default|i prefer|i like|i usually)\b/i
+const temporaryCue = /这次|这回|这一轮|仅此一次|\b(?:this time|just this once|for this reply|for now)\b/i
+const behaviorCue = /先(?:给|看|说|列|讲|检查|讨论)|简短|详细|简洁|说重点|给个例子|给.*?示例|回滚|跑.*?测试|运行.*?验证|先说.*?原因|\b(?:concisely|briefly|examples? first|show .*examples?|test before|prefer|start with|lead with|explain .*why)\b/i
+const secret = /-----BEGIN [A-Z ]+PRIVATE KEY-----|\b(?:sk-[\w-]{12,}|gh[pousr]_[\w]{12,}|github_pat_[\w_]{12,}|AKIA[A-Z0-9]{16})\b|\bauthorization\s*:\s*bearer\b|(?:api[ _-]?key|pass(?:word|phrase)|access[ _-]?token|token|密钥|密码)\s*[:=：]|\b\w+:\/\/[^\s/@]+:[^\s/@]+@/i
+
+export function hasSecret(text: string): boolean { return secret.test(text) }
+
+export interface Signal {
+  text: string
+  explicit: boolean
+  session: string
+}
+
+/** Exclude quotes, code, attachments, and probable credentials before auxiliary calls. */
+export function authoredLines(message: UserMessage): string[] {
+  if (message.source.kind !== 'user') return []
+  const content = message.content.filter(block => block.type === 'text').map(block => block.text).join('\n')
+  if (content.length > 12_000) return []
+  const lines: string[] = []
+  let fence: string | undefined
+  for (const line of content.split(/\r?\n/u)) {
+    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/u.exec(line)
+    if (fence !== undefined) {
+      if (marker?.[1]?.startsWith(fence) && marker[2]?.trim() === '') fence = undefined
+      continue
+    }
+    if (marker?.[1]) { fence = marker[1]; continue }
+    if (/^\s*>|^ {4}|^\t/u.test(line) || secret.test(line)) continue
+    const text = line.replace(/`+[^`]*`+|!?\[[^\]]*\]\([^)]*\)|<[^>]*>/gu, '').trim()
+    if (text && text.length <= 300) lines.push(text)
+  }
+  return lines
+}
+
+/** Keep only short, authored preference signals from a live user input. */
+export function collectMessage(message: UserMessage, sessionId: string): Signal | undefined {
+  const lines = authoredLines(message).filter(text => (explicitCue.test(text) || behaviorCue.test(text)) &&
+    (!temporaryCue.test(text) || explicitCue.test(text))).slice(0, 3)
+  if (lines.length === 0) return undefined
+  return {
+    text: lines.join('\n'),
+    explicit: lines.some(line => explicitCue.test(line)),
+    session: createHash('sha256').update(sessionId).digest('hex'),
+  }
+}
+
+const proposal = z.strictObject({
+  id: z.uuid().optional(),
+  dimension: z.enum(DIMENSIONS),
+  text: traitText,
+  evidence: z.number().int().min(0),
+  kind: z.enum(['explicit', 'observed']),
+})
+const proposals = z.strictObject({ traits: z.array(proposal).max(12) })
+export type Proposal = z.infer<typeof proposal>
+
+/** Decode the auxiliary response before it can affect the document. */
+export function parseProposals(output: string): Proposal[] {
+  if (output.length > 10_000) return []
+  try {
+    const raw = output.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/iu, '$1')
+    return proposals.safeParse(JSON.parse(raw)).data?.traits ?? []
+  } catch {
+    return []
+  }
+}
+
+/** Apply additive, bounded updates. An inferred change needs two distinct sessions. */
+export function mergeProposals(profile: Profile, updates: readonly Proposal[], signals: readonly Signal[]): Profile {
+  let traits = profile.traits
+  for (const update of updates) {
+    const evidence = signals[update.evidence]
+    const normalized = normalizeTrait(update.text)
+    if (!evidence || !normalized || secret.test(update.text)) continue
+
+    const same = traits.find(trait => trait.dimension === update.dimension && normalizeTrait(trait.text) === normalized)
+    const previous = traits.find(trait => trait.id === update.id)
+    if (update.id !== undefined && previous?.dimension !== update.dimension) continue
+    const candidate = same?.status === 'candidate' ? same : undefined
+    const target = candidate?.target ?? (previous?.status === 'active' ? previous.id : previous?.target)
+    const active = traits.find(trait => trait.id === target && trait.status === 'active')
+    if (same?.status === 'active' || active?.locked || candidate?.locked) continue
+
+    const explicit = update.kind === 'explicit' && evidence.explicit
+    const corroborated = candidate?.evidenceSession !== undefined && candidate.evidenceSession !== evidence.session
+    if (!explicit && !corroborated && candidate !== undefined) continue
+    const change = explicit || corroborated
+    const replacement: Trait = {
+      id: (change ? active?.id : undefined) ?? candidate?.id ?? crypto.randomUUID(),
+      dimension: update.dimension,
+      text: update.text,
+      source: explicit ? 'explicit' : 'observed',
+      status: change ? 'active' : 'candidate',
+      locked: false,
+      updatedAt: Date.now(),
+      ...(!change ? { evidenceSession: evidence.session, ...(active ? { target: active.id } : {}) } : {}),
+    }
+    const remaining = traits.filter(trait => trait.id !== replacement.id && trait.id !== candidate?.id &&
+      !(change && active && trait.target === active.id))
+    if (remaining.length < MAX_TRAITS) traits = [...remaining, replacement]
+  }
+  return traits === profile.traits ? profile : { ...profile, traits }
+}

@@ -1,0 +1,3 @@
+- insert:
+    - id: starhub-user-profile
+      name: '@starhub/dsh-user-profile'

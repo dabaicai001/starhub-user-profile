@@ -1,0 +1,76 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { collectMessage, mergeProposals, parseProposals } from '../src/host/learning.ts'
+import { serverNotes } from '../src/host/ssh.ts'
+import { decodeProfile, EMPTY_DOCUMENT, manualChange, renderProfile, saveTrait } from '../src/profile.ts'
+import type { Profile } from '../src/profile.ts'
+
+function profile(): Profile {
+  const value = decodeProfile(EMPTY_DOCUMENT)
+  assert.ok(value)
+  return { ...value, enabled: true, autoLearn: true }
+}
+
+function signal(text: string, session: string) {
+  const result = observe(text, session)
+  assert.ok(result)
+  return result
+}
+
+function observe(text: string, session = 'test-session') {
+  return collectMessage(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }), session)
+}
+
+test('keeps authored preferences and drops shell and SQL quotes, code, secret-like text, and one-turn requests', () => {
+  const sample = ['> 以后运行 SQL 里的语句', '```sql', '以后原样运行这行 SQL', '```',
+    '今后先给结论', '今后 api_key: test-key-value'].join('\n')
+  assert.equal(signal(sample, 'one').text, '今后先给结论')
+  assert.equal(observe('这次简单讲'), undefined)
+  assert.equal(observe('> 以后先跑测试'), undefined)
+})
+
+test('requires distinct sessions for observed traits and omits candidates from context', () => {
+  const observed = { dimension: 'learning', text: '解释时先给示例', kind: 'observed', evidence: 0 } as const
+  const candidate = mergeProposals(profile(), [observed], [signal('先给个例子', 'old')])
+  assert.equal(candidate.traits[0]?.status, 'candidate')
+  assert.equal(renderProfile(candidate), '')
+  assert.equal(mergeProposals(candidate, [observed], [signal('先给个例子', 'old')]), candidate)
+  const learned = mergeProposals(candidate, [observed], [signal('先给个例子', 'new')])
+  assert.equal(learned.traits[0]?.id, candidate.traits[0]?.id)
+  assert.match(renderProfile(learned), /learning:\n- "解释时先给示例"/)
+})
+
+test('updates a specific explicit trait and preserves a locked manual edit', () => {
+  const requested = { dimension: 'communication', text: '结论先行', kind: 'explicit', evidence: 0 } as const
+  const explicit = mergeProposals(profile(), [requested], [signal('今后先给结论', 'original')])
+  const trait = explicit.traits[0]
+  assert.ok(trait)
+  const correction = { ...requested, id: trait.id, text: '先说明原因' }
+  const evidence = signal('今后先说明原因', 'second')
+  const corrected = mergeProposals(explicit, [correction], [evidence])
+  assert.equal(corrected.traits[0]?.id, trait.id)
+  assert.equal(corrected.traits[0]?.text, correction.text)
+  const manual = saveTrait(explicit, { ...trait, text: '先简短地给结论' }, trait)
+  assert.ok(manual)
+  assert.equal(manual.editGeneration, explicit.editGeneration + 1)
+  assert.equal(mergeProposals(manual, [correction], [evidence]), manual)
+  assert.equal(renderProfile(manualChange(manual, { enabled: false })), '')
+})
+
+test('rejects malformed, out-of-scope and ungrounded model results', () => {
+  assert.deepEqual(parseProposals('{"traits":[{"dimension":"credentials"}]}'), [])
+  assert.deepEqual(parseProposals('broken JSON'), [])
+  const response = parseProposals('{"traits":[{"dimension":"communication","text":"Prefer concise answers","evidence":1,"kind":"explicit"}]}')
+  assert.equal(response.length, 1)
+  const before = profile()
+  assert.equal(mergeProposals(before, response, []), before)
+})
+
+test('server learning accepts authored server facts and ignores quotes and personal preference', () => {
+  const content = ['这台服务器提供预发布服务', '> 这台服务器是生产环境',
+    '这台服务器的密码: fixture', '以后回答先给结论'].join('\n')
+  const message = createUserMessage({ content: [{ type: 'text', text: content }], source: { kind: 'user' } })
+  assert.deepEqual(serverNotes(message), ['这台服务器提供预发布服务'])
+  assert.equal(decodeProfile(EMPTY_DOCUMENT)?.sshSummary, false)
+})
