@@ -8,7 +8,13 @@
 
 首版在 DSH `0.2.2-rc.3` 上验收。发布前用一个仅安装本插件的官方 DSH Profile 验证安装和完整的画像流程。
 
-在本地执行 `npm ci`、`npm test` 和 `npm pack`。在官方 DSH 的「插件 → 添加插件」中填写生成的 `starhub-dsh-user-profile-0.1.0.tgz` 的绝对路径。安装后从「设置 → AI 用户画像」使用。也可用 `dsh plugin --profile web add <tarball>` 安装到本地 Web Profile。画像面向单人使用的 Profile。
+从 [GitHub Releases](https://github.com/dabaicai001/starhub-user-profile/releases) 选择标有 `-win.tgz`、`-linux.tgz` 或 `-mac.tgz` 的安装包。在官方 DSH 的「插件 → 添加插件」里粘贴对应安装包的下载链接或本地绝对路径。安装后从「设置 → AI 用户画像」使用。也可用 `dsh plugin --profile web add <tarball>` 安装到本地 Web Profile。画像面向单人使用的 Profile。
+
+## 构建与发布
+
+本地运行 `npm ci`、`npm test` 和 `npm pack`。安装 pnpm 后，可用 `npm run smoke -- ./starhub-dsh-user-profile-<版本>.tgz` 验证实际安装、设置保存和重启读取。
+
+GitHub Actions 在 Windows x64、Linux x64 和 macOS Apple Silicon 上分别构建、安装和验收。平台后缀方便查找，包内为通用 JavaScript 插件资产。推送和 `package.json` 版本一致的 `v<版本>` 标签后，三个平台均通过才创建 Release 并附上对应的 `.tgz`。
 
 ## 侧写特质
 

@@ -1,0 +1,94 @@
+name: Build user-profile packages
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*.*.*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Package and smoke test (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: win
+            runner: windows-2025
+          - platform: linux
+            runner: ubuntu-24.04
+          - platform: mac
+            runner: macos-15
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+      - uses: pnpm/action-setup@v6
+        with:
+          version: '10.30.3'
+      - run: npm ci --no-audit --no-fund
+      - run: npm test
+      - name: Pack and install into official DSH
+        id: package
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          version=$(node -p "require('./package.json').version")
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "Tag $GITHUB_REF_NAME does not match package version v$version" >&2
+            exit 1
+          fi
+          mkdir -p artifacts
+          npm pack --pack-destination artifacts
+          package="artifacts/starhub-dsh-user-profile-$version-$PLATFORM.tgz"
+          mv "artifacts/starhub-dsh-user-profile-$version.tgz" "$package"
+          npm run smoke -- "$package"
+          echo "path=$package" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: user-profile-${{ matrix.platform }}
+          path: ${{ steps.package.outputs.path }}
+          if-no-files-found: error
+
+  release:
+    name: Publish the three packages
+    needs: package
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: user-profile-*
+          merge-multiple: true
+          path: artifacts
+      - name: Attach platform packages to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          packages=(
+            "artifacts/starhub-dsh-user-profile-$version-win.tgz"
+            "artifacts/starhub-dsh-user-profile-$version-linux.tgz"
+            "artifacts/starhub-dsh-user-profile-$version-mac.tgz"
+          )
+          for package in "${packages[@]}"; do
+            test -s "$package"
+          done
+          gh release create "$GITHUB_REF_NAME" "${packages[@]}" \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+            --title "StarHub AI 用户画像 $GITHUB_REF_NAME"
