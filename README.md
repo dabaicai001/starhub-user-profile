@@ -8,7 +8,7 @@
 
 [StarHub](https://github.com/dabaicai001/starhub/releases) 0.150.0 起也随主包交付画像。在同一个 DSH Profile 中，两种安装方式共用「设置 → AI 用户画像」和已保存的特质。
 
-首版在 DSH `0.2.2-rc.3` 上验收。发布前用一个仅安装本插件的官方 DSH Profile 验证安装和完整的画像流程。
+插件要求 DSH `0.2.2-rc.3` 或更新版本。发布时用最低支持版本和 npm `latest` 实测安装、客户端加载、保存画像与重启读取。每日 GitHub Actions 会重新验收 `latest`，并在 Linux 上检查官方 `alpha` 通道。
 
 从 [GitHub Releases](https://github.com/dabaicai001/starhub-user-profile/releases) 选择标有 `-win.tgz`、`-linux.tgz` 或 `-mac.tgz` 的安装包。在官方 DSH 的「插件 → 添加插件」里粘贴对应安装包的下载链接或本地绝对路径。安装后从「设置 → AI 用户画像」使用。也可用 `dsh plugin --profile web add <tarball>` 安装到本地 Web Profile。画像面向单人使用的 Profile。
 

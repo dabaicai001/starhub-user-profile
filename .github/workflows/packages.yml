@@ -6,6 +6,8 @@ on:
     tags: ['v*.*.*']
   pull_request:
     branches: [main]
+  schedule:
+    - cron: '23 18 * * *'
   workflow_dispatch:
 
 permissions:
@@ -57,6 +59,21 @@ jobs:
           mv "artifacts/starhub-dsh-user-profile-$version.tgz" "$package"
           npm run smoke -- "$package"
           echo "path=$package" >> "$GITHUB_OUTPUT"
+      - name: Test the current official DSH
+        shell: bash
+        env:
+          PACKAGE: ${{ steps.package.outputs.path }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          channels=(latest)
+          if [[ "$PLATFORM" == 'linux' && ( "$GITHUB_EVENT_NAME" == 'schedule' || "$GITHUB_EVENT_NAME" == 'workflow_dispatch' ) ]]; then
+            channels+=(alpha)
+          fi
+          for channel in "${channels[@]}"; do
+            host_dir="$RUNNER_TEMP/dsh-$channel"
+            npm install --prefix "$host_dir" --registry https://registry.npmjs.org --no-save --no-package-lock --no-audit --no-fund "@deepseek-ai/dsh@$channel"
+            STARHUB_DSH_CLI="$host_dir/node_modules/@deepseek-ai/dsh/lib/bin.js" npm run smoke -- "$PACKAGE"
+          done
       - uses: actions/upload-artifact@v7
         with:
           name: user-profile-${{ matrix.platform }}

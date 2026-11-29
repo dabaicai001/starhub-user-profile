@@ -2,13 +2,17 @@ import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 
 const archive = process.argv[2]
 assert.ok(archive, 'Usage: npm run smoke -- <tarball>')
-const cli = fileURLToPath(new URL('../node_modules/@deepseek-ai/dsh/lib/bin.js', import.meta.url))
+const cli = process.env.STARHUB_DSH_CLI
+  ? resolve(process.env.STARHUB_DSH_CLI)
+  : fileURLToPath(new URL('../node_modules/@deepseek-ai/dsh/lib/bin.js', import.meta.url))
+const { version: dshVersion } = JSON.parse(await readFile(join(dirname(cli), '..', 'package.json'), 'utf8'))
+console.log(`Testing official DSH ${dshVersion} on ${process.platform}/${process.arch}`)
 const home = await mkdtemp(join(await realpath(tmpdir()), 'starhub-user-profile-smoke-'))
 const env = { ...process.env, DSH_HOME: home, DSH_TELEMETRY_DISABLED: '1' }
 const packageName = '@starhub/dsh-user-profile'
