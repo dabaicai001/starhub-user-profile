@@ -1,5 +1,7 @@
 const zh = {
   title: 'AI 用户画像',
+  intro: '管理 AI 在对话中参考的长期偏好。',
+  preferences: '画像设置', traits: '画像特质', all: '全部',
   enable: '在对话中使用画像',
   learn: '从对话中自动学习',
   learnHint: '有相关偏好时，回合结束后会由当前配置的模型在后台归纳。',
@@ -8,7 +10,8 @@ const zh = {
   historyHint: '用于回答的画像摘要可能出现在 DSH 会话记录中。',
   dimensions: { communication: '沟通表达', learning: '学习与理解', collaboration: '协作方式', workflow: '工作习惯', decision: '决策偏好' },
   sources: { manual: '手动添加或确认', explicit: '用户明确表达', observed: '从对话归纳' },
-  locked: '已锁定', candidate: '候选', empty: '暂无特质', add: '添加特质', edit: '编辑', save: '保存', cancel: '取消',
+  locked: '已锁定', candidate: '候选', empty: '暂无特质', emptyHint: '添加一条希望 AI 记住的偏好，例如「先给结论」。',
+  filteredEmpty: '这个维度暂无特质。', add: '添加特质', edit: '编辑', editTrait: '编辑特质', save: '保存', cancel: '取消',
   dimension: '维度', description: '特质描述', unlock: '解锁', lock: '锁定', approve: '确认', remove: '删除',
   preview: '预览发送给 AI 的画像', previewEmpty: '当前没有可注入的画像内容。', clear: '清空画像',
   clearConfirm: '清空已生效和候选特质，并取消已排队的学习。',
@@ -20,6 +23,8 @@ const zh = {
 
 const en: typeof zh = {
   title: 'AI User Profile',
+  intro: 'Manage the long-term preferences AI can use in your conversations.',
+  preferences: 'Profile settings', traits: 'Profile traits', all: 'All',
   enable: 'Use the profile in conversations',
   learn: 'Learn from conversations',
   learnHint: 'After a relevant turn, the configured model can summarize preferences in the background.',
@@ -28,7 +33,8 @@ const en: typeof zh = {
   historyHint: 'The profile summary sent to the model may appear in DSH session history.',
   dimensions: { communication: 'Communication', learning: 'Learning', collaboration: 'Collaboration', workflow: 'Work habits', decision: 'Decision preferences' },
   sources: { manual: 'Added or confirmed by you', explicit: 'Stated by you', observed: 'Learned from conversation' },
-  locked: 'Locked', candidate: 'Candidate', empty: 'No traits yet', add: 'Add trait', edit: 'Edit', save: 'Save', cancel: 'Cancel',
+  locked: 'Locked', candidate: 'Candidate', empty: 'No traits yet', emptyHint: 'Add a preference you want AI to remember, such as “Start with the conclusion.”',
+  filteredEmpty: 'No traits in this category yet.', add: 'Add trait', edit: 'Edit', editTrait: 'Edit trait', save: 'Save', cancel: 'Cancel',
   dimension: 'Dimension', description: 'Trait description', unlock: 'Unlock', lock: 'Lock', approve: 'Confirm', remove: 'Delete',
   preview: 'Preview the profile sent to AI', previewEmpty: 'There is no profile content to include.', clear: 'Clear profile',
   clearConfirm: 'Clear active and candidate traits and cancel queued learning.',

@@ -1,6 +1,6 @@
 {
   "name": "@starhub/dsh-user-profile",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "A standalone DeepSeek Harness plugin for learning and editing AI user profile traits",
   "type": "module",
   "repository": "github:dabaicai001/starhub-user-profile",
@@ -15,7 +15,7 @@
     "bundle": { "patch": "./cordis.patch.yml" },
     "client": {
       "platform": "web",
-      "inject": ["@deepseek-ai/dsh-client-ui-settings"]
+      "inject": ["@deepseek-ai/dsh-client-locale", "@deepseek-ai/dsh-client-ui-settings"]
     }
   },
   "files": ["dist/*.js", "cordis.patch.yml"],
@@ -29,6 +29,7 @@
     "@deepseek-ai/cordis": "~4.1.0",
     "@deepseek-ai/dsh": "0.2.2-rc.3",
     "@deepseek-ai/dsh-agent": "0.2.2-rc.3",
+    "@deepseek-ai/dsh-client-locale": "0.2.2-rc.3",
     "@deepseek-ai/dsh-client-ui-settings": "0.2.2-rc.3",
     "@deepseek-ai/dsh-client-ui-renderer": "0.2.2-rc.3",
     "@deepseek-ai/dsh-llm": "0.2.2-rc.3",
