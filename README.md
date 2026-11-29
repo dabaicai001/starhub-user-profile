@@ -4,7 +4,9 @@
 
 ## 独立安装
 
-插件以独立的 npm 包和 tarball 交付，在官方 DSH 插件页安装。用 `dsh.bundle.patch` 注册宿主插件，用 `dsh.client` 加载设置页。对话事件、模型调用和上下文注入使用 DSH 的扩展接口，宿主运行所需的服务由 DSH 提供。现有 StarHub 工作台可与画像插件一起安装。
+插件以独立的 npm 包和 tarball 交付，可直接在官方 DSH 插件页安装。用 `dsh.bundle.patch` 注册宿主插件，用 `dsh.client` 加载设置页。对话事件、模型调用和上下文注入使用 DSH 的扩展接口，宿主运行所需的服务由 DSH 提供。
+
+[StarHub](https://github.com/dabaicai001/starhub/releases) 0.150.0 起也随主包交付画像。在同一个 DSH Profile 中，两种安装方式共用「设置 → AI 用户画像」和已保存的特质。
 
 首版在 DSH `0.2.2-rc.3` 上验收。发布前用一个仅安装本插件的官方 DSH Profile 验证安装和完整的画像流程。
 
