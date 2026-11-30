@@ -19,9 +19,14 @@ export interface Signal {
 
 /** Exclude quotes, code, attachments, and probable credentials before auxiliary calls. */
 export function authoredLines(message: UserMessage): string[] {
+  return authorLines(message, 300, 12_000)
+}
+
+/** Prose lines of a message that match the given limits, or nothing when it is too long. */
+function authorLines(message: UserMessage, maxLine: number, maxTotal: number): string[] {
   if (message.source.kind !== 'user') return []
   const content = message.content.filter(block => block.type === 'text').map(block => block.text).join('\n')
-  if (content.length > 12_000) return []
+  if (content.length > maxTotal) return []
   const lines: string[] = []
   let fence: string | undefined
   for (const line of content.split(/\r?\n/u)) {
@@ -33,9 +38,39 @@ export function authoredLines(message: UserMessage): string[] {
     if (marker?.[1]) { fence = marker[1]; continue }
     if (/^\s*>|^ {4}|^\t/u.test(line) || secret.test(line)) continue
     const text = line.replace(/`+[^`]*`+|!?\[[^\]]*\]\([^)]*\)|<[^>]*>/gu, '').trim()
-    if (text && text.length <= 300) lines.push(text)
+    if (text && text.length <= maxLine) lines.push(text)
   }
   return lines
+}
+
+const BOOTSTRAP_TEXT_LIMIT = 3_000
+const BOOTSTRAP_LIMIT = 6
+
+/**
+ * Broader first-message excerpt for the one-shot profile initialization.
+ * Unlike preference learning it keeps any authored prose, still without quotes,
+ * code, attachments, or credential candidates.
+ */
+export function bootstrapText(message: UserMessage): string {
+  const lines: string[] = []
+  let length = 0
+  for (const line of authorLines(message, 800, 20_000)) {
+    if (length + line.length > BOOTSTRAP_TEXT_LIMIT) break
+    lines.push(line)
+    length += line.length + 1
+  }
+  return lines.join('\n').trim()
+}
+
+/** Collect the first conversation message as the source of basic user information. */
+export function collectBootstrap(message: UserMessage, sessionId: string): Signal | undefined {
+  const text = bootstrapText(message)
+  if (text.length < 20) return undefined
+  return {
+    text,
+    explicit: false,
+    session: createHash('sha256').update(sessionId).digest('hex'),
+  }
 }
 
 /** Keep only short, authored preference signals from a live user input. */
@@ -104,6 +139,32 @@ export function mergeProposals(profile: Profile, updates: readonly Proposal[], s
     const remaining = traits.filter(trait => trait.id !== replacement.id && trait.id !== candidate?.id &&
       !(change && active && trait.target === active.id))
     if (remaining.length < MAX_TRAITS) traits = [...remaining, replacement]
+  }
+  return traits === profile.traits ? profile : { ...profile, traits }
+}
+
+/**
+ * Apply the one-shot initialization of an empty profile. Basic information drawn
+ * from the first conversation takes effect immediately; later learning still
+ * needs an explicit statement or corroboration across sessions.
+ */
+export function mergeBootstrap(profile: Profile, updates: readonly Proposal[]): Profile {
+  if (profile.traits.length > 0) return profile
+  let traits = profile.traits
+  for (const update of updates.slice(0, BOOTSTRAP_LIMIT)) {
+    if (update.evidence !== 0 || traits.length >= MAX_TRAITS) continue
+    const normalized = normalizeTrait(update.text)
+    if (!normalized || secret.test(update.text)) continue
+    if (traits.some(trait => trait.dimension === update.dimension && normalizeTrait(trait.text) === normalized)) continue
+    traits = [...traits, {
+      id: crypto.randomUUID(),
+      dimension: update.dimension,
+      text: update.text,
+      source: 'observed',
+      status: 'active',
+      locked: false,
+      updatedAt: Date.now(),
+    }]
   }
   return traits === profile.traits ? profile : { ...profile, traits }
 }

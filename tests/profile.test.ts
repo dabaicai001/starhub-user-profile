@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
-import { collectMessage, mergeProposals, parseProposals } from '../src/host/learning.ts'
+import { bootstrapText, collectBootstrap, collectMessage, mergeBootstrap, mergeProposals, parseProposals } from '../src/host/learning.ts'
 import { materiallyChanged, mergeSummary, observationLines, overlapsFact, parseSummary, serverNotes } from '../src/host/ssh.ts'
 import { decodeProfile, EMPTY_DOCUMENT, manualChange, renderProfile, saveTrait } from '../src/profile.ts'
 import type { Profile } from '../src/profile.ts'
@@ -39,6 +39,40 @@ test('requires distinct sessions for observed traits and omits candidates from c
   const learned = mergeProposals(candidate, [observed], [signal('先给个例子', 'new')])
   assert.equal(learned.traits[0]?.id, candidate.traits[0]?.id)
   assert.match(renderProfile(learned), /learning:\n- "解释时先给示例"/)
+})
+
+test('first conversation initializes basic traits without preference cues', () => {
+  const content = ['我在做一个 MySQL 订单查询的性能优化，日常用 Go 和 Rust。',
+    '```sql', 'SELECT * FROM orders', '```', '> 以后先给结论'].join('\n')
+  const message = createUserMessage({ content: [{ type: 'text', text: content }], source: { kind: 'user' } })
+  assert.equal(bootstrapText(message), '我在做一个 MySQL 订单查询的性能优化，日常用 Go 和 Rust。')
+  assert.ok(collectBootstrap(message, 'first'))
+  assert.equal(collectBootstrap(createUserMessage({ content: [{ type: 'text', text: '你好' }], source: { kind: 'user' } }), 'short'), undefined)
+
+  const traits = [{ dimension: 'workflow', text: '在用 MySQL 做订单查询性能优化', kind: 'observed', evidence: 0 }] as const
+  const initialized = mergeBootstrap(profile(), traits)
+  assert.equal(initialized.traits[0]?.status, 'active')
+  assert.equal(initialized.traits[0]?.source, 'observed')
+  assert.match(renderProfile(initialized), /workflow:\n- "在用 MySQL 做订单查询性能优化"/)
+})
+
+test('initialization only fills an empty profile and keeps bounded, deduplicated basics', () => {
+  const base = mergeBootstrap(profile(), [{ dimension: 'communication', text: '用中文交流', kind: 'observed', evidence: 0 }])
+  assert.equal(base.traits.length, 1)
+  assert.equal(mergeBootstrap(base, [{ dimension: 'workflow', text: '用 Go', kind: 'observed', evidence: 0 }]), base)
+
+  const duplicates = mergeBootstrap(profile(), [
+    { dimension: 'communication', text: '用中文交流', kind: 'observed', evidence: 0 },
+    { dimension: 'communication', text: '用中文交流。', kind: 'observed', evidence: 0 },
+    { dimension: 'communication', text: '密码: fixture-value', kind: 'observed', evidence: 0 },
+    { dimension: 'workflow', text: '不存在的证据', kind: 'observed', evidence: 2 },
+  ])
+  assert.equal(duplicates.traits.length, 1)
+
+  const tooMany = mergeBootstrap(profile(), Array.from({ length: 10 }, (_, index) => ({
+    dimension: 'workflow' as const, text: `固定惯例 ${index}`, kind: 'observed' as const, evidence: 0,
+  })))
+  assert.equal(tooMany.traits.length, 6)
 })
 
 test('updates a specific explicit trait and preserves a locked manual edit', () => {
