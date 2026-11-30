@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { createMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { collectMessage, mergeProposals, parseProposals } from '../src/host/learning.ts'
-import { serverNotes } from '../src/host/ssh.ts'
+import { materiallyChanged, observationLines, overlapsFact, serverNotes } from '../src/host/ssh.ts'
 import { decodeProfile, EMPTY_DOCUMENT, manualChange, renderProfile, saveTrait } from '../src/profile.ts'
 import type { Profile } from '../src/profile.ts'
 
@@ -73,4 +73,23 @@ test('server learning accepts authored server facts and ignores quotes and perso
   const message = createUserMessage({ content: [{ type: 'text', text: content }], source: { kind: 'user' } })
   assert.deepEqual(serverNotes(message), ['这台服务器提供预发布服务'])
   assert.equal(decodeProfile(EMPTY_DOCUMENT)?.sshSummary, false)
+})
+
+test('assistant observations keep prose conclusions and drop code, quotes and secrets', () => {
+  const content = ['这台服务器是预发布环境。', '```bash', 'cat /etc/shadow', '```',
+    '> 引用行', '日志目录在 /srv/app/logs', 'api_key: sk-test-test-test-test'].join('\n')
+  const message = createMessage({
+    role: 'assistant' as const,
+    content: [{ type: 'text' as const, text: content }],
+    source: { kind: 'model' as const, provider: 'test', model: 'test' },
+  })
+  assert.deepEqual(observationLines(message), ['这台服务器是预发布环境。', '日志目录在 /srv/app/logs'])
+})
+
+test('high-overlap facts are skipped while new facts are written', () => {
+  assert.equal(overlapsFact('测试/开发服务器', '这是一台测试开发服务器'), true)
+  assert.equal(overlapsFact('预发布环境', '生产环境'), false)
+  assert.equal(materiallyChanged({ purpose: '测试/开发服务器' }, { purpose: '测试开发服务器' }), false)
+  assert.equal(materiallyChanged({ purpose: '测试/开发服务器' }, { purpose: '预发布环境' }), true)
+  assert.equal(materiallyChanged({ purpose: '部署在 /srv/app' }, { deployment: '/srv/app' }), true)
 })
