@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { collectMessage, mergeProposals, parseProposals } from '../src/host/learning.ts'
-import { materiallyChanged, observationLines, overlapsFact, serverNotes } from '../src/host/ssh.ts'
+import { materiallyChanged, mergeSummary, observationLines, overlapsFact, parseSummary, serverNotes } from '../src/host/ssh.ts'
 import { decodeProfile, EMPTY_DOCUMENT, manualChange, renderProfile, saveTrait } from '../src/profile.ts'
 import type { Profile } from '../src/profile.ts'
 
@@ -87,9 +87,44 @@ test('assistant observations keep prose conclusions and drop code, quotes and se
 })
 
 test('high-overlap facts are skipped while new facts are written', () => {
+  const empty = { facts: {}, inventory: {} }
   assert.equal(overlapsFact('测试/开发服务器', '这是一台测试开发服务器'), true)
   assert.equal(overlapsFact('预发布环境', '生产环境'), false)
-  assert.equal(materiallyChanged({ purpose: '测试/开发服务器' }, { purpose: '测试开发服务器' }), false)
-  assert.equal(materiallyChanged({ purpose: '测试/开发服务器' }, { purpose: '预发布环境' }), true)
-  assert.equal(materiallyChanged({ purpose: '部署在 /srv/app' }, { deployment: '/srv/app' }), true)
+  assert.equal(materiallyChanged({ ...empty, facts: { purpose: '测试/开发服务器' } }, { ...empty, facts: { purpose: '测试开发服务器' } }), false)
+  assert.equal(materiallyChanged({ ...empty, facts: { purpose: '测试/开发服务器' } }, { ...empty, facts: { purpose: '预发布环境' } }), true)
+  assert.equal(materiallyChanged({ ...empty, facts: { purpose: '部署在 /srv/app' } }, { ...empty, facts: { deployment: '/srv/app' } }), true)
+})
+
+test('inventory stores directories, scripts and logs but never business data', () => {
+  const raw = JSON.stringify({
+    version: 2,
+    facts: { purpose: '账单归属修正', environment: '预发布环境' },
+    inventory: {
+      '/srv/app/scripts': '发布与回滚脚本',
+      '/var/log/app': '应用日志，按天轮转',
+      '/srv/app/order': '商城订单金额计算脚本',
+    },
+  })
+  const summary = parseSummary(raw)
+  assert.deepEqual(summary, {
+    facts: { environment: '预发布环境' },
+    inventory: { '/srv/app/scripts': '发布与回滚脚本', '/var/log/app': '应用日志，按天轮转' },
+  })
+})
+
+test('version 1 summaries migrate to facts only and drop business fields', () => {
+  const raw = JSON.stringify({
+    version: 1,
+    facts: { purpose: '用于账单主体相关数据的预演', deployment: '日志在 /var/log/app' },
+  })
+  assert.deepEqual(parseSummary(raw), { facts: { deployment: '日志在 /var/log/app' }, inventory: {} })
+  assert.deepEqual(parseSummary(null), { facts: {}, inventory: {} })
+})
+
+test('mergeSummary updates topics and caps the inventory', () => {
+  const before = { facts: { purpose: '预发布' }, inventory: { '/a': '发布脚本' } }
+  const merged = mergeSummary(before, { facts: {}, inventory: { '/a': '发布与回滚脚本', '/b': '日志目录' } })
+  assert.deepEqual(merged.inventory, { '/a': '发布与回滚脚本', '/b': '日志目录' })
+  assert.equal(materiallyChanged(before, { facts: {}, inventory: { '/a': '发布脚本' } }), false)
+  assert.equal(materiallyChanged(before, { facts: {}, inventory: { '/b': '日志目录' } }), true)
 })
