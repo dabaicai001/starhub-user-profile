@@ -95,7 +95,7 @@ test('high-overlap facts are skipped while new facts are written', () => {
   assert.equal(materiallyChanged({ ...empty, facts: { purpose: '部署在 /srv/app' } }, { ...empty, facts: { deployment: '/srv/app' } }), true)
 })
 
-test('inventory stores directories, scripts and logs but never business data', () => {
+test('inventory keeps path topics and only drops credential-looking entries', () => {
   const raw = JSON.stringify({
     version: 2,
     facts: { purpose: '账单归属修正', environment: '预发布环境' },
@@ -104,25 +104,30 @@ test('inventory stores directories, scripts and logs but never business data', (
       '/var/log/app': '应用日志，按天轮转',
       '/srv/mall': '商城订单服务目录',
       '/srv/app/order': '商城订单金额计算脚本',
+      '/srv/app/secret': '密码: fixture',
     },
   })
   const summary = parseSummary(raw)
   assert.deepEqual(summary, {
-    facts: { environment: '预发布环境' },
+    facts: { purpose: '账单归属修正', environment: '预发布环境' },
     inventory: {
       '/srv/app/scripts': '发布与回滚脚本',
       '/var/log/app': '应用日志，按天轮转',
       '/srv/mall': '商城订单服务目录',
+      '/srv/app/order': '商城订单金额计算脚本',
     },
   })
 })
 
-test('version 1 summaries migrate to facts only and drop business fields', () => {
+test('version 1 summaries migrate to facts only', () => {
   const raw = JSON.stringify({
     version: 1,
     facts: { purpose: '用于账单主体相关数据的预演', deployment: '日志在 /var/log/app' },
   })
-  assert.deepEqual(parseSummary(raw), { facts: { deployment: '日志在 /var/log/app' }, inventory: {} })
+  assert.deepEqual(parseSummary(raw), {
+    facts: { purpose: '用于账单主体相关数据的预演', deployment: '日志在 /var/log/app' },
+    inventory: {},
+  })
   assert.deepEqual(parseSummary(null), { facts: {}, inventory: {} })
 })
 
