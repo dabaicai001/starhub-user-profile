@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { bootstrapText, collectBootstrap, collectMessage, mergeBootstrap, mergeProposals, parseProposals } from '../src/host/learning.ts'
-import { materiallyChanged, mergeSummary, observationLines, overlapsFact, parseSummary, serverNotes } from '../src/host/ssh.ts'
+import { materiallyChanged, mergeSummary, observationLines, overlapsFact, parseSummary, pickConnection, serverNotes } from '../src/host/ssh.ts'
 import { decodeProfile, EMPTY_DOCUMENT, manualChange, renderProfile, saveTrait } from '../src/profile.ts'
 import type { Profile } from '../src/profile.ts'
 
@@ -109,15 +109,65 @@ test('server learning accepts authored server facts and ignores quotes and perso
   assert.equal(decodeProfile(EMPTY_DOCUMENT)?.sshSummary, false)
 })
 
+test('server notes keep log paths and file names, including inline code', () => {
+  const content = '@测试服务器SSH (work@39.105.22.67) /home/work/logs  看一下这个 supervisor-api-service.log 的日志'
+  const message = createUserMessage({ content: [{ type: 'text', text: content }], source: { kind: 'user' } })
+  assert.equal(serverNotes(message).length, 1)
+  assert.match(serverNotes(message)[0] ?? '', /supervisor-api-service\.log/)
+
+  const inline = '看一下这个 `/home/work/logs/supervisor-api-service.log` 的日志'
+  const inlineMessage = createUserMessage({ content: [{ type: 'text', text: inline }], source: { kind: 'user' } })
+  assert.deepEqual(serverNotes(inlineMessage), ['看一下这个 /home/work/logs/supervisor-api-service.log 的日志'])
+
+  const urlMessage = createUserMessage({
+    content: [{ type: 'text', text: 'https://example.com/api/a1/mall/calculate/amount 这个接口 mallId: 1' }],
+    source: { kind: 'user' },
+  })
+  assert.deepEqual(serverNotes(urlMessage), [])
+})
+
 test('assistant observations keep prose conclusions and drop code, quotes and secrets', () => {
-  const content = ['这台服务器是预发布环境。', '```bash', 'cat /etc/shadow', '```',
-    '> 引用行', '日志目录在 /srv/app/logs', 'api_key: sk-test-test-test-test'].join('\n')
+  const content = ['### 1. 日志证据（`/home/work/logs/supervisor-api-service.log`）',
+    '这台服务器是预发布环境。', '```bash', 'cat /etc/shadow', '```',
+    '> 引用行', 'api_key: sk-test-test-test-test'].join('\n')
   const message = createMessage({
     role: 'assistant' as const,
     content: [{ type: 'text' as const, text: content }],
     source: { kind: 'model' as const, provider: 'test', model: 'test' },
   })
-  assert.deepEqual(observationLines(message), ['这台服务器是预发布环境。', '日志目录在 /srv/app/logs'])
+  assert.deepEqual(observationLines(message), [
+    '### 1. 日志证据（/home/work/logs/supervisor-api-service.log）',
+    '这台服务器是预发布环境。',
+  ])
+})
+
+test('long assistant answers keep both the opening evidence and the closing conclusion', () => {
+  const content = [
+    '### 日志证据（`/home/work/logs/supervisor-api-service.log`）',
+    ...Array.from({ length: 40 }, (_, index) => `第 ${index + 2} 行业务描述`),
+    '结论：日志在 /home/work/logs。',
+  ].join('\n')
+  const message = createMessage({
+    role: 'assistant' as const,
+    content: [{ type: 'text' as const, text: content }],
+    source: { kind: 'model' as const, provider: 'test', model: 'test' },
+  })
+  const lines = observationLines(message)
+  assert.equal(lines.length, 24)
+  assert.match(lines[0] ?? '', /supervisor-api-service\.log/)
+  assert.match(lines.at(-1) ?? '', /结论：日志在 \/home\/work\/logs/)
+})
+
+test('stale terminal ids fall back to a live connection for the same asset', () => {
+  const connections = [
+    { assetId: 'a1', terminalSessionId: 'a1__first' },
+    { assetId: 'a1', terminalSessionId: 'a1__second' },
+    { assetId: 'b1', terminalSessionId: 'b1__only' },
+  ]
+  assert.equal(pickConnection(connections, 'a1', 'a1__first')?.terminalSessionId, 'a1__first')
+  assert.equal(pickConnection(connections, 'a1', 'a1__stale')?.terminalSessionId, 'a1__first')
+  assert.equal(pickConnection(connections, 'a1')?.terminalSessionId, 'a1__first')
+  assert.equal(pickConnection(connections, 'c1', 'c1__x'), undefined)
 })
 
 test('high-overlap facts are skipped while new facts are written', () => {

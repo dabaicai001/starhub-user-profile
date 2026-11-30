@@ -3,7 +3,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { AssistantMessage, Session, UserMessage } from '@deepseek-ai/dsh-session'
 import { z } from 'zod'
 import { NAMESPACE } from '../profile.ts'
-import { authoredLines, hasSecret } from './learning.ts'
+import { hasSecret } from './learning.ts'
 import { complete } from './model.ts'
 import type { Route } from './model.ts'
 
@@ -54,16 +54,46 @@ Record ONLY this server's operational information: directory layout and which sc
 Never record business data or business logic: order/pricing/amount/settlement/commission calculations, financial totals, customer or product data, business rules, SQL formulas, or business workflow details. If an observation mixes both, keep only its operational part. Describe a script's operational role, not what business it computes.
 notes are the user's own statements in this turn; observations are the assistant's conclusions after using the server through SSH in this turn; before is the summary already stored on the server. Omit anything already present in before with the same meaning. Do not copy credentials, private user data, raw commands, long file contents, or facts about other machines. If nothing new is confirmed, return {}.`
 
-/** Capture only direct notes that refer to a server and can support a durable fact. */
+/**
+ * Authored server lines, keeping inline-code contents (paths and file names are
+ * usually written in backticks). Quotes, fenced code and credentials are still
+ * dropped; the extraction instruction decides what is a durable fact.
+ */
+function serverAuthoredLines(message: UserMessage): string[] {
+  if (message.source.kind !== 'user') return []
+  const content = message.content.filter(block => block.type === 'text').map(block => block.text).join('\n')
+  if (content.length > 12_000) return []
+  const lines: string[] = []
+  let fence: string | undefined
+  for (const line of content.split(/\r?\n/u)) {
+    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/u.exec(line)
+    if (fence !== undefined) {
+      if (marker?.[1]?.startsWith(fence) && marker[2]?.trim() === '') fence = undefined
+      continue
+    }
+    if (marker?.[1]) { fence = marker[1]; continue }
+    if (/^\s*>|^ {4}|^\t/u.test(line) || hasSecret(line)) continue
+    const text = line.replace(/`+([^`]*)`+/gu, '$1').replace(/!?\[[^\]]*\]\([^)]*\)/gu, '').replace(/<[^>]*>/gu, '').trim()
+    if (text && text.length <= 300) lines.push(text)
+  }
+  return lines
+}
+
+/** Server-ops vocabulary plus absolute paths; avoids dropping "看一下这个日志" style notes. */
+const SERVER_NOTE = /(?:这台|本机|该服务器|此服务器|服务器|主机|机器|日志|目录|路径|脚本|服务|进程|端口|配置|部署|运行环境|维护约定|(?:^|[\s(（])\/(?:[\w.-]+\/)+|\b(?:this (?:server|host|machine)|deployment (?:path|directory)|maintenance (?:window|schedule)|logs?|scripts?|services?|ports?|config)\b)/i
+
+/** Capture direct server notes from the user, capped for the auxiliary call. */
 export function serverNotes(message: UserMessage): string[] {
-  return authoredLines(message).filter(line => /(?:这台|本机|该服务器|此服务器|服务器用途|部署目录|部署在|运行环境|维护约定|\b(?:this (?:server|host|machine)|deployment (?:path|directory)|maintenance (?:window|schedule))\b)/i.test(line)).slice(0, 3)
+  return serverAuthoredLines(message).filter(line => SERVER_NOTE.test(line)).slice(0, 3)
 }
 
 /**
  * Capture the assistant's own conclusions from a turn, not raw tool output.
- * Code fences, quotes, probable credentials and overlong lines are dropped.
+ * Code fences, quotes, probable credentials and overlong lines are dropped;
+ * inline-code contents are kept because operational paths and file names are
+ * usually wrapped in backticks.
  * @param message - one assembled assistant message (its text blocks only).
- * @returns up to 8 short prose lines (≤300 chars each).
+ * @returns up to 24 short prose lines (≤300 chars each), head and tail.
  */
 export function observationLines(message: AssistantMessage): string[] {
   const content = message.content.filter(block => block.type === 'text').map(block => block.text).join('\n')
@@ -78,10 +108,11 @@ export function observationLines(message: AssistantMessage): string[] {
     }
     if (marker?.[1]) { fence = marker[1]; continue }
     if (/^\s*>|^ {4}|^\t/u.test(line) || hasSecret(line)) continue
-    const text = line.replace(/`+[^`]*`+|!?\[[^\]]*\]\([^)]*\)|<[^>]*>/gu, '').trim()
+    const text = line.replace(/`+([^`]*)`+/gu, '$1').replace(/!?\[[^\]]*\]\([^)]*\)/gu, '').replace(/<[^>]*>/gu, '').trim()
     if (text && text.length <= 300) lines.push(text)
   }
-  return lines.slice(-8)
+  if (lines.length <= 24) return lines
+  return [...lines.slice(0, 16), ...lines.slice(-8)]
 }
 
 /** Fold case, whitespace and punctuation so near-duplicate facts compare equal. */
@@ -202,6 +233,24 @@ interface SshTurn {
   usedSsh: boolean
 }
 
+/**
+ * Pick the summary connection for a bound conversation. Prefer the exact
+ * terminal session from the reference; fall back to any live connection for
+ * the same asset so a stale terminal id (reconnect/new tab) does not disable
+ * the summary pipeline. The remote file is per account, so any live connection
+ * of that asset writes the same file.
+ */
+export function pickConnection<T extends { readonly assetId: string; readonly terminalSessionId: string }>(
+  connections: readonly T[],
+  assetId: string,
+  terminalSessionId?: string,
+): T | undefined {
+  const exact = terminalSessionId === undefined
+    ? undefined
+    : connections.find(item => item.assetId === assetId && item.terminalSessionId === terminalSessionId)
+  return exact ?? connections.find(item => item.assetId === assetId)
+}
+
 /** Connect the independent user-profile Host to StarHub when both optional services exist. */
 export function installSshSummary(ctx: Context, enabled: () => boolean): void {
   const service = ctx.get(SSH_SUMMARY_SERVICE) as SshSummaryService
@@ -238,8 +287,8 @@ export function installSshSummary(ctx: Context, enabled: () => boolean): void {
     if (turn.connection) return turn.connection
     if (!turn.signal) return undefined
     const bound = target(agent, turn.signal)
-    if (!bound?.terminalSessionId) return undefined
-    const connection = service.get(bound.assetId, bound.terminalSessionId)
+    if (!bound?.assetId) return undefined
+    const connection = pickConnection(service.list(), bound.assetId, bound.terminalSessionId)
     if (connection) turn.connection = connection
     return connection
   }
