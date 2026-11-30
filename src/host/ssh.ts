@@ -53,7 +53,7 @@ const SSH_TOOL = /^(?:ssh|sftp)_/u
  * pricing, money and settlement rules stay out. This is a conservative safety
  * net behind the extraction instruction, not a semantic classifier.
  */
-const BUSINESS = /(?:金额|价格|单价|总价|费用|结算|账单|订单|商品|商城|优惠|折扣|库存|销量|毛利|利润|退款|支付|充值|积分|会员等级|计算公式|计价|计费|客户资料|手机号|身份证|银行卡|人民币|¥)|\b(?:select|insert|update|delete)\b[\s\S]*\b(?:from|into|set|where)\b/iu
+const BUSINESS = /(?:金额|价格|单价|总价|费用|结算|账单|优惠|折扣|库存|销量|毛利|利润|退款|充值|积分|会员等级|计算公式|计价|计费|客户资料|手机号|身份证|银行卡|人民币|¥)|\b(?:select|insert|update|delete)\b[\s\S]*\b(?:from|into|set|where)\b/iu
 
 /** Whether a line carries business data or business logic that must not be stored. */
 export function hasBusiness(text: string): boolean {

@@ -102,13 +102,18 @@ test('inventory stores directories, scripts and logs but never business data', (
     inventory: {
       '/srv/app/scripts': '发布与回滚脚本',
       '/var/log/app': '应用日志，按天轮转',
+      '/srv/mall': '商城订单服务目录',
       '/srv/app/order': '商城订单金额计算脚本',
     },
   })
   const summary = parseSummary(raw)
   assert.deepEqual(summary, {
     facts: { environment: '预发布环境' },
-    inventory: { '/srv/app/scripts': '发布与回滚脚本', '/var/log/app': '应用日志，按天轮转' },
+    inventory: {
+      '/srv/app/scripts': '发布与回滚脚本',
+      '/var/log/app': '应用日志，按天轮转',
+      '/srv/mall': '商城订单服务目录',
+    },
   })
 })
 
