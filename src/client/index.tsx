@@ -2,11 +2,14 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type { ConfigForm } from '@deepseek-ai/dsh-client-ui-settings/client'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
-import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { decodeProfile, DIMENSIONS, manualChange, MAX_TRAIT_LENGTH, NAMESPACE, renderProfile, saveTrait } from '../profile.ts'
 import type { Dimension, Profile, Trait } from '../profile.ts'
+import type { HistoryStatus } from '../host/history.ts'
 import { messages } from './messages.ts'
 import style from './settings.module.css'
+
+const HISTORY_URL = '/starhub-user-profile/history'
 
 interface Draft {
   dimension: Dimension
@@ -42,6 +45,23 @@ function ToggleRow({ title, description, checked, disabled, onChange }: ToggleRo
   </label>
 }
 
+type Copy = ReturnType<typeof messages>
+
+function historyProgress(copy: Copy, job: HistoryStatus): string {
+  return job.phase === 'summarizing'
+    ? copy.historySummarizing(job.processed, job.total)
+    : copy.historyCollecting(job.processed, job.total)
+}
+
+function historyResult(copy: Copy, job: HistoryStatus): string {
+  if (job.note === 'no-sessions') return copy.historyNoSessions
+  if (job.error === 'model-unavailable') return copy.historyModel
+  if (job.error === 'llm-failed') return copy.historyModelFailed
+  if (job.state === 'failed') return copy.historyFailed
+  if (job.state === 'cancelled') return copy.historyCancelled
+  return copy.historyDone(job.sessions, job.learned)
+}
+
 function Settings({ form, language }: SettingsProps) {
   const copy = messages(language)
   const id = useId()
@@ -53,15 +73,61 @@ function Settings({ form, language }: SettingsProps) {
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [confirmClear, setConfirmClear] = useState(false)
+  const [job, setJob] = useState<HistoryStatus>()
+  const [starting, setStarting] = useState(false)
+  const [historyUnavailable, setHistoryUnavailable] = useState(false)
   const draftInput = useRef<HTMLInputElement>(null)
   const draftOpen = draft !== undefined
   useEffect(() => { if (draftOpen) draftInput.current?.focus() }, [draftOpen])
+
+  const readJob = useCallback(async () => {
+    try {
+      const response = await fetch(HISTORY_URL, { credentials: 'same-origin', cache: 'no-store' })
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      setJob(await response.json() as HistoryStatus)
+      setHistoryUnavailable(false)
+    } catch {
+      setHistoryUnavailable(true)
+    }
+  }, [])
+
+  useEffect(() => { void readJob() }, [readJob])
+  const running = job?.state === 'running'
+  useEffect(() => {
+    if (!running) return
+    const timer = setInterval(() => { void readJob() }, 800)
+    return () => clearInterval(timer)
+  }, [running, readJob])
 
   if (snapshot.status !== 'ready') return <p role="status">{snapshot.status === 'loading' ? copy.loading : copy.unavailable}</p>
   if (!profile) return <p role="alert">{copy.invalid}</p>
   const disabled = saving || !snapshot.writable
   const preview = renderProfile(profile)
   const visibleTraits = profile.traits.filter(trait => filter === 'all' || trait.dimension === filter)
+  const percent = job && job.total > 0 ? Math.min(100, Math.round(job.processed / job.total * 100)) : 0
+
+  async function postHistory(action: 'start' | 'cancel'): Promise<void> {
+    try {
+      await fetch(HISTORY_URL, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ action }),
+      })
+      await readJob()
+    } catch {
+      setHistoryUnavailable(true)
+    }
+  }
+
+  async function startHistory(): Promise<void> {
+    setStarting(true)
+    try {
+      await postHistory('start')
+    } finally {
+      setStarting(false)
+    }
+  }
 
   async function write(next: Profile | undefined): Promise<boolean> {
     setNotice('')
@@ -96,6 +162,38 @@ function Settings({ form, language }: SettingsProps) {
         onChange={sshSummary => void write(manualChange(profile, { sshSummary }))} />
     </section>
     {!snapshot.writable && <p className={style.muted}>{copy.readOnly}</p>}
+
+    <section className={style.history} aria-labelledby={`${id}-history`}>
+      <header className={style.historyHeader}>
+        <h3 id={`${id}-history`}>{copy.historyTitle}</h3>
+        <p className={style.muted}>{copy.historyIntro}</p>
+      </header>
+      {job?.state === 'running' ? (
+        <div className={style.historyRunning}>
+          <div className={style.progress} role="progressbar" aria-valuemin={0} aria-valuemax={Math.max(job.total, 1)}
+            aria-valuenow={job.processed} aria-label={copy.historyTitle}>
+            <span className={style.progressFill} style={{ width: `${percent}%` }} />
+          </div>
+          <div className={style.historyMeta}>
+            <span role="status">{historyProgress(copy, job)}</span>
+            <span className={style.muted}>{copy.historyLearned(job.learned)}</span>
+          </div>
+          <div className={style.actions}>
+            <button type="button" className={style.button} onClick={() => void postHistory('cancel')}>{copy.historyCancel}</button>
+          </div>
+        </div>
+      ) : (
+        <div className={style.historyActions}>
+          <button type="button" className={`${style.button} ${style.primary}`} disabled={disabled || starting}
+            onClick={() => void startHistory()}>{starting ? copy.historyStarting : copy.historyStart}</button>
+          {historyUnavailable
+            ? <p className={style.muted}>{copy.historyUnavailable}</p>
+            : job && job.state !== 'idle'
+              ? <p className={job.state === 'failed' ? style.error : style.notice} role="status">{historyResult(copy, job)}</p>
+              : null}
+        </div>
+      )}
+    </section>
 
     <section className={style.traitSection} aria-labelledby={`${id}-traits`}>
       <header className={style.traitHeader}>

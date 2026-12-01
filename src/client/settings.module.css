@@ -219,3 +219,36 @@
   .switch input:checked + .track { border-color: Highlight; background: Highlight; }
   .switch input:checked + .track::after { background: HighlightText; }
 }
+
+.history {
+  display: grid;
+  gap: 10px;
+  padding: 14px 15px;
+  background: var(--profile-surface);
+  border: 1px solid var(--profile-line);
+  border-radius: 14px;
+}
+.historyHeader { display: grid; gap: 3px; }
+.historyHeader h3 { font-size: 15px; font-weight: 700; }
+.historyActions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.historyRunning { display: grid; gap: 8px; }
+.progress {
+  block-size: 8px;
+  border: 1px solid var(--profile-line);
+  border-radius: 99px;
+  background: var(--profile-soft);
+  overflow: hidden;
+}
+.progressFill {
+  display: block;
+  block-size: 100%;
+  background: var(--profile-accent);
+  transition: width 250ms ease;
+}
+.historyMeta {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px 10px;
+  font-size: 12px;
+}

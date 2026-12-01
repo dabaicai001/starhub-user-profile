@@ -8,6 +8,7 @@ import { decodeProfile, DIMENSIONS, EMPTY_DOCUMENT, NAMESPACE, renderProfile } f
 import type { Profile } from '../profile.ts'
 import { collectBootstrap, collectMessage, mergeBootstrap, mergeProposals, parseProposals } from './learning.ts'
 import type { Signal } from './learning.ts'
+import { installHistory } from './history.ts'
 import { complete } from './model.ts'
 import type { Route } from './model.ts'
 import { installSshSummary, SSH_SUMMARY_SERVICE } from './ssh.ts'
@@ -72,6 +73,9 @@ export function apply(ctx: Context, config: ConfigValues): void {
   const read = () => decodeProfile(config.document.get())
   ctx.inject([SSH_SUMMARY_SERVICE, 'starhub-turn-target'], child => {
     installSshSummary(child, () => read()?.sshSummary === true)
+  })
+  ctx.inject(['webServer', 'sessionQuery', 'agentDefaultModel'], child => {
+    installHistory(child, read)
   })
 
   async function runNextBatch(): Promise<void> {

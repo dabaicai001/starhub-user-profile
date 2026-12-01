@@ -44,7 +44,19 @@ function authorLines(message: UserMessage, maxLine: number, maxTotal: number): s
 }
 
 const BOOTSTRAP_TEXT_LIMIT = 3_000
+const HISTORY_TEXT_LIMIT = 1_200
 const BOOTSTRAP_LIMIT = 6
+
+function collectText(lines: readonly string[], limit: number): string {
+  const kept: string[] = []
+  let length = 0
+  for (const line of lines) {
+    if (length + line.length > limit) break
+    kept.push(line)
+    length += line.length + 1
+  }
+  return kept.join('\n').trim()
+}
 
 /**
  * Broader first-message excerpt for the one-shot profile initialization.
@@ -52,14 +64,15 @@ const BOOTSTRAP_LIMIT = 6
  * code, attachments, or credential candidates.
  */
 export function bootstrapText(message: UserMessage): string {
-  const lines: string[] = []
-  let length = 0
-  for (const line of authorLines(message, 800, 20_000)) {
-    if (length + line.length > BOOTSTRAP_TEXT_LIMIT) break
-    lines.push(line)
-    length += line.length + 1
-  }
-  return lines.join('\n').trim()
+  return collectText(authorLines(message, 800, 20_000), BOOTSTRAP_TEXT_LIMIT)
+}
+
+/**
+ * Authored prose of one historical user message, bounded per message so a long
+ * pasted request cannot crowd out the rest of the corpus.
+ */
+export function historyText(message: UserMessage): string {
+  return collectText(authorLines(message, 600, 20_000), HISTORY_TEXT_LIMIT)
 }
 
 /** Collect the first conversation message as the source of basic user information. */
@@ -156,6 +169,31 @@ export function mergeBootstrap(profile: Profile, updates: readonly Proposal[]): 
     const normalized = normalizeTrait(update.text)
     if (!normalized || secret.test(update.text)) continue
     if (traits.some(trait => trait.dimension === update.dimension && normalizeTrait(trait.text) === normalized)) continue
+    traits = [...traits, {
+      id: crypto.randomUUID(),
+      dimension: update.dimension,
+      text: update.text,
+      source: 'observed',
+      status: 'active',
+      locked: false,
+      updatedAt: Date.now(),
+    }]
+  }
+  return traits === profile.traits ? profile : { ...profile, traits }
+}
+
+/**
+ * Add traits summarized from the user's own conversation history. The user asked
+ * for this explicitly, so new entries take effect immediately; existing entries
+ * are never rewritten and already covered traits are skipped.
+ */
+export function mergeHistoryTraits(profile: Profile, updates: readonly Proposal[]): Profile {
+  let traits = profile.traits
+  for (const update of updates) {
+    if (update.evidence !== 0 || traits.length >= MAX_TRAITS) continue
+    const normalized = normalizeTrait(update.text)
+    if (!normalized || secret.test(update.text)) continue
+    if (traits.some(trait => normalizeTrait(trait.text) === normalized)) continue
     traits = [...traits, {
       id: crypto.randomUUID(),
       dimension: update.dimension,
