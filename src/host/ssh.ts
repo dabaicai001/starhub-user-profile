@@ -4,7 +4,7 @@ import type { AssistantMessage, Session, UserMessage } from '@deepseek-ai/dsh-se
 import { z } from 'zod'
 import { NAMESPACE } from '../profile.ts'
 import { hasSecret } from './learning.ts'
-import { complete } from './model.ts'
+import { complete, SUMMARY_MAX_TOKENS } from './model.ts'
 import type { Route } from './model.ts'
 
 export const SSH_SUMMARY_SERVICE = 'starhub-ssh-summary'
@@ -24,17 +24,20 @@ interface SshSummaryService {
 
 type TurnTarget = (agent: Agent, signal: AbortSignal) => { assetId: string; terminalSessionId?: string } | undefined
 
-const fact = z.string().trim().min(1).max(300).regex(/^[^\p{Cc}\p{Cf}]+$/u).refine(text => !hasSecret(text)).optional()
-const factsSchema = z.strictObject({ purpose: fact, environment: fact, deployment: fact, maintenance: fact })
+/** One stored fact: a single line, free of control characters and credentials. */
+const fact = z.string().trim().min(1).max(400).regex(/^[^\p{Cc}\p{Cf}]+$/u).refine(text => !hasSecret(text)).optional()
+// Unknown keys are stripped instead of failing the whole answer: the model is
+// told to return one shape, and a stray field must not discard usable facts.
+const factsSchema = z.object({ purpose: fact, environment: fact, deployment: fact, maintenance: fact })
 type ServerFacts = z.infer<typeof factsSchema>
-const inventoryKey = z.string().trim().min(1).max(160).regex(/^[^\p{Cc}\p{Cf}]+$/u)
-const inventoryNote = z.string().trim().min(1).max(320).regex(/^[^\p{Cc}\p{Cf}]+$/u)
+const inventoryKey = z.string().trim().min(1).max(200).regex(/^[^\p{Cc}\p{Cf}]+$/u)
+const inventoryNote = z.string().trim().min(1).max(400).regex(/^[^\p{Cc}\p{Cf}]+$/u)
 const inventorySchema = z.record(inventoryKey, inventoryNote)
 const storedSchema = z.union([
-  z.strictObject({ version: z.literal(1), facts: factsSchema }),
-  z.strictObject({ version: z.literal(2), facts: factsSchema, inventory: inventorySchema.optional() }),
+  z.object({ version: z.literal(1), facts: factsSchema }),
+  z.object({ version: z.literal(2), facts: factsSchema, inventory: inventorySchema.optional() }),
 ])
-const changesSchema = z.strictObject({ facts: factsSchema.optional(), inventory: inventorySchema.optional() })
+const changesSchema = z.object({ facts: factsSchema.optional(), inventory: inventorySchema.optional() })
 
 /** One server's durable operational knowledge; version 2 adds the keyed inventory. */
 export interface ServerSummary {
@@ -44,9 +47,29 @@ export interface ServerSummary {
 
 type ServerChanges = ServerSummary
 
-const MAX_INVENTORY = 24
+/** Inventory topics kept in one document; the oldest topics fall off first. */
+export const MAX_INVENTORY = 24
 const MAX_BYTES = 8192
+/** Accepted size of one model answer: the summary itself is capped on merge. */
+const MAX_CHANGES = 12_000
 const SSH_TOOL = /^(?:ssh|sftp)_/u
+
+/** Per-phase budgets: a stalled read must not eat the model's time. */
+const READ_TIMEOUT_MS = 8_000
+const MODEL_TIMEOUT_MS = 90_000
+const WRITE_TIMEOUT_MS = 8_000
+
+const WARN_PREFIX = '[starhub-user-profile] SSH summary:'
+
+/**
+ * Report one background problem. The pipeline is optional user-facing work, so
+ * a failure never interrupts the terminal — but it must leave a trace; staying
+ * silent is what made "nothing is recorded" impossible to diagnose.
+ * @param message - short, credential-free description of the failed phase.
+ */
+function warn(message: string): void {
+  console.warn(`${WARN_PREFIX} ${message}`)
+}
 
 const INSTRUCTION = `You generate the durable summary of one SSH server. Follow this content contract exactly; the summary is stored on the server and reused later.
 Return only a JSON object shaped as {"facts":{"purpose"?:string,"environment"?:string,"deployment"?:string,"maintenance"?:string},"inventory":{"<topic>":"<one short line>"}}.
@@ -118,6 +141,27 @@ export function observationLines(message: AssistantMessage): string[] {
 /** Fold case, whitespace and punctuation so near-duplicate facts compare equal. */
 function normalizeFact(text: string): string {
   return text.toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '')
+}
+
+/**
+ * Collapse line breaks and whitespace runs so one fact stays one line.
+ * Models wrap long values; the stored document keeps single-line fields.
+ * @param text - raw field text.
+ * @returns the single-line form.
+ */
+export function normalizeLine(text: string): string {
+  return text.replace(/\s+/gu, ' ').trim()
+}
+
+/** Normalize every value of one keyed record; `undefined` when a value is not text. */
+function normalizeRecord(source: unknown): Record<string, string> | undefined {
+  if (typeof source !== 'object' || source === null || Array.isArray(source)) return undefined
+  const result: Record<string, string> = {}
+  for (const [key, value] of Object.entries(source)) {
+    if (typeof value !== 'string') return undefined
+    result[normalizeLine(key)] = normalizeLine(value)
+  }
+  return result
 }
 
 function bigrams(text: string): Set<string> {
@@ -213,13 +257,28 @@ export function parseSummary(raw: string | null): ServerSummary | undefined {
   } catch { return undefined }
 }
 
-function parseChanges(output: string): ServerChanges | undefined {
-  if (output.length > 4000) return undefined
+/**
+ * Decode one model answer into a change set.
+ *
+ * Tolerant by design: line breaks are collapsed, unknown keys are ignored and
+ * the size bound matches the document (8 KiB) rather than half of it. A valid
+ * answer must become a change set, not disappear silently.
+ * @param output - text returned by the summary call.
+ * @returns the normalized change set, or `undefined` when the answer is unusable.
+ */
+export function parseChanges(output: string): ServerChanges | undefined {
+  if (output.length > MAX_CHANGES) return undefined
   try {
     const json = output.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/iu, '$1')
-    const parsed = changesSchema.safeParse(JSON.parse(json))
-    if (!parsed.success) return undefined
-    return scrubSummary({ facts: parsed.data.facts ?? {}, inventory: parsed.data.inventory ?? {} })
+    const parsed: unknown = JSON.parse(json)
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return undefined
+    const record = parsed as Record<string, unknown>
+    const facts = record.facts === undefined ? {} : normalizeRecord(record.facts)
+    const inventory = record.inventory === undefined ? {} : normalizeRecord(record.inventory)
+    if (facts === undefined || inventory === undefined) return undefined
+    const result = changesSchema.safeParse({ facts, inventory })
+    if (!result.success) return undefined
+    return scrubSummary({ facts: result.data.facts ?? {}, inventory: result.data.inventory ?? {} })
   } catch { return undefined }
 }
 
@@ -227,10 +286,22 @@ interface SshTurn {
   lifetime: AbortSignal
   signal?: AbortSignal
   connection?: Connection
+  /** Asset (and terminal page) the conversation referenced; survives reconnects. */
+  bound?: { assetId: string; terminalSessionId?: string }
   snapshot?: string
   notes: string[]
   observations: string[]
   usedSsh: boolean
+}
+
+/** One pending summary write, keyed by asset so a reconnect does not lose it. */
+interface SummaryJob {
+  readonly assetId: string
+  readonly terminalSessionId?: string
+  readonly notes: string[]
+  readonly observations: string[]
+  readonly route: Route
+  readonly lifetime: AbortSignal
 }
 
 /**
@@ -256,8 +327,8 @@ export function installSshSummary(ctx: Context, enabled: () => boolean): void {
   const service = ctx.get(SSH_SUMMARY_SERVICE) as SshSummaryService
   const target = ctx.get('starhub-turn-target') as TurnTarget
   const turns = new WeakMap<Session, SshTurn>()
-  const jobs = new WeakMap<Connection, { notes: string[]; observations: string[]; route: Route; lifetime: AbortSignal }>()
-  const draining = new WeakSet<Connection>()
+  const jobs = new Map<string, SummaryJob>()
+  const draining = new Set<string>()
   let cache = new WeakMap<Connection, ServerSummary>()
   let controller: AbortController | undefined
 
@@ -279,6 +350,7 @@ export function installSshSummary(ctx: Context, enabled: () => boolean): void {
       controller?.abort()
       controller = undefined
       cache = new WeakMap()
+      jobs.clear()
     }
   }
 
@@ -289,38 +361,70 @@ export function installSshSummary(ctx: Context, enabled: () => boolean): void {
     const bound = target(agent, turn.signal)
     if (!bound?.assetId) return undefined
     const connection = pickConnection(service.list(), bound.assetId, bound.terminalSessionId)
-    if (connection) turn.connection = connection
+    if (!connection) return undefined
+    turn.bound = bound
+    turn.connection = connection
     return connection
   }
 
-  async function drain(connection: Connection): Promise<void> {
-    if (draining.has(connection)) return
-    draining.add(connection)
+  /** Run one phase under a per-phase deadline on top of the plugin lifetime. */
+  function phase<T>(lifetime: AbortSignal, timeoutMs: number, run: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    const signal = AbortSignal.any([lifetime, AbortSignal.timeout(timeoutMs)])
+    signal.throwIfAborted()
+    return run(signal)
+  }
+
+  async function runJob(job: SummaryJob): Promise<void> {
+    if (job.lifetime !== controller?.signal || !enabled()) return
+    // Re-pick on every attempt: the terminal may have reconnected since the turn.
+    const connection = pickConnection(service.list(), job.assetId, job.terminalSessionId)
+    if (connection === undefined) return
     try {
-      let job = jobs.get(connection)
+      const raw = await phase(job.lifetime, READ_TIMEOUT_MS, signal => connection.read(signal))
+      const before = parseSummary(raw)
+      if (before === undefined) {
+        warn(`远端摘要文件无法解析(资产 ${job.assetId}),本次跳过`)
+        return
+      }
+      cache.set(connection, before)
+      const answer = await phase(job.lifetime, MODEL_TIMEOUT_MS, signal => complete(
+        ctx, job.route, INSTRUCTION,
+        { before, notes: job.notes, observations: job.observations },
+        signal, SSH_SUMMARY_SERVICE, SUMMARY_MAX_TOKENS,
+      ))
+      if (answer.text === '') {
+        warn(`模型未返回内容(finish=${answer.finish}, 资产 ${job.assetId})`)
+        return
+      }
+      const changes = parseChanges(answer.text)
+      if (changes === undefined) {
+        warn(`模型结论不是合法摘要(finish=${answer.finish}, 长度 ${answer.text.length}, 资产 ${job.assetId})`)
+        return
+      }
+      if (job.lifetime !== controller?.signal || !enabled() || !materiallyChanged(before, changes)) return
+      const summary = mergeSummary(before, changes)
+      const document = JSON.stringify({ version: 2, facts: summary.facts, inventory: summary.inventory })
+      const saved = await phase(job.lifetime, WRITE_TIMEOUT_MS, signal => connection.write(raw, document, signal))
+      if (saved) cache.set(connection, summary)
+      else warn(`远端摘要未能写入(文件已被另一连接修改或连接已断开,资产 ${job.assetId})`)
+    } catch (error) {
+      // Optional background I/O can lose the connection at any point; report once.
+      warn(`后台读写未完成(资产 ${job.assetId}):${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  async function drain(assetId: string): Promise<void> {
+    if (draining.has(assetId)) return
+    draining.add(assetId)
+    try {
+      let job = jobs.get(assetId)
       while (job) {
-        jobs.delete(connection)
-        const signal = AbortSignal.any([job.lifetime, AbortSignal.timeout(30_000)])
-        try {
-          signal.throwIfAborted()
-          const raw = await connection.read(signal)
-          const before = parseSummary(raw)
-          if (before && !signal.aborted) {
-            cache.set(connection, before)
-            const changes = parseChanges(await complete(ctx, job.route, INSTRUCTION, { before, notes: job.notes, observations: job.observations }, signal, SSH_SUMMARY_SERVICE))
-            if (changes && !signal.aborted && enabled() && materiallyChanged(before, changes)) {
-              const summary = mergeSummary(before, changes)
-              const document = JSON.stringify({ version: 2, facts: summary.facts, inventory: summary.inventory })
-              if (await connection.write(raw, document, signal) && !signal.aborted) {
-                cache.set(connection, summary)
-              }
-            }
-          }
-        } catch { /* SSH profile I/O is optional and can lose the connection at any point. */ }
-        job = jobs.get(connection)
+        jobs.delete(assetId)
+        await runJob(job)
+        job = jobs.get(assetId)
       }
     } finally {
-      draining.delete(connection)
+      draining.delete(assetId)
     }
   }
 
@@ -375,16 +479,21 @@ export function installSshSummary(ctx: Context, enabled: () => boolean): void {
       const lines = observationLines(event.data.message)
       if (lines.length > 0) turn.observations = lines
     } else if (event.type === 'turn/end' && event.data.reason.kind === 'completed' &&
-      turn.connection && (turn.notes.length > 0 || (turn.usedSsh && turn.observations.length > 0))) {
+      turn.bound && (turn.notes.length > 0 || (turn.usedSsh && turn.observations.length > 0))) {
       const route = agent.model.current()
       if (!route) return
-      const connection = turn.connection
-      const prior = jobs.get(connection)
-      const sameRoute = prior?.route.provider === route.provider && prior.route.model === route.model && prior.lifetime === lifetime
+      const { bound } = turn
+      const prior = jobs.get(bound.assetId)
+      const sameRoute = prior?.route.provider === route.provider && prior.route.model === route.model &&
+        prior.lifetime === lifetime && prior.terminalSessionId === bound.terminalSessionId
       const notes = sameRoute ? [...prior.notes, ...turn.notes].slice(-6) : turn.notes.slice(-6)
       const observations = sameRoute ? [...prior.observations, ...turn.observations].slice(-8) : turn.observations.slice(-8)
-      jobs.set(connection, { notes, observations, route, lifetime })
-      void ctx.agents.withoutInitiator(() => drain(connection))
+      jobs.set(bound.assetId, {
+        assetId: bound.assetId,
+        ...(bound.terminalSessionId === undefined ? {} : { terminalSessionId: bound.terminalSessionId }),
+        notes, observations, route, lifetime,
+      })
+      void ctx.agents.withoutInitiator(() => drain(bound.assetId))
     }
   })
 }

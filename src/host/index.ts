@@ -57,7 +57,7 @@ async function infer(ctx: Context, route: Route, profile: Profile, signals: read
     traits: known,
     signals: signals.map(({ text, explicit }) => ({ text, explicit })),
   }, signal, NAMESPACE)
-  return parseProposals(output)
+  return parseProposals(output.text)
 }
 
 /** Own the session observer, serialized background learner and per-turn prompt snapshot. */

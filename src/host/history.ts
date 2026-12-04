@@ -164,8 +164,8 @@ export function installHistory(ctx: Context, readProfile: () => Profile | undefi
         traits: knownTraits(),
         signals: [{ text: batch.text, explicit: false }],
       }, signal, NAMESPACE)
-      if (!output.trim()) throw new Error('llm-failed')
-      const learned = await apply(parseProposals(output))
+      if (!output.text) throw new Error('llm-failed')
+      const learned = await apply(parseProposals(output.text))
       status = { ...status, processed: status.processed + batch.count, learned: status.learned + learned }
     }
   }
