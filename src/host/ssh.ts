@@ -404,6 +404,8 @@ interface SummaryJob {
   readonly observations: string[]
   readonly commands: string[]
   readonly outputs: string[]
+  /** Raw session id carried as the provider request identity. */
+  readonly sessionId: string
   readonly route: Route
   readonly lifetime: AbortSignal
 }
@@ -498,10 +500,10 @@ export function installSshSummary(ctx: Context, enabled: () => boolean): void {
       const answer = await phase(job.lifetime, MODEL_TIMEOUT_MS, signal => complete(
         ctx, job.route, INSTRUCTION,
         { before, notes: job.notes, observations: job.observations, commands: job.commands, outputs: job.outputs },
-        signal, SSH_SUMMARY_SERVICE, SUMMARY_MAX_TOKENS,
+        signal, SSH_SUMMARY_SERVICE, SUMMARY_MAX_TOKENS, job.sessionId,
       ))
       if (answer.text === '') {
-        warn(`模型未返回内容(finish=${answer.finish}, 资产 ${job.assetId})`)
+        warn(`模型未返回内容(finish=${answer.finish}${answer.error === undefined ? '' : `, ${answer.error}`}, 资产 ${job.assetId})`)
         return
       }
       const changes = parseChanges(answer.text)
@@ -623,7 +625,7 @@ export function installSshSummary(ctx: Context, enabled: () => boolean): void {
       jobs.set(bound.assetId, {
         assetId: bound.assetId,
         ...(bound.terminalSessionId === undefined ? {} : { terminalSessionId: bound.terminalSessionId }),
-        notes, observations, commands, outputs, route, lifetime,
+        notes, observations, commands, outputs, sessionId: session.id, route, lifetime,
       })
       void ctx.agents.withoutInitiator(() => drain(bound.assetId))
     }

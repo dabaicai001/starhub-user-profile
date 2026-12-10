@@ -33,6 +33,13 @@ export interface CompletionResult {
   text: string
   /** Provider stop reason (`stop`, `max-tokens`, `aborted`, `error`, …). */
   finish: string
+  /**
+   * Failure detail for `finish: error`, credential-free and short enough to
+   * show in the settings page. Without it the only visible symptom is an empty
+   * answer, which is exactly the "nothing happens" report this pipeline must
+   * not produce.
+   */
+  error?: string
 }
 
 /**
@@ -59,21 +66,51 @@ export async function complete(
   signal: AbortSignal,
   purpose: 'starhub-user-profile' | 'starhub-ssh-summary',
   maxTokens: number = DEFAULT_MAX_TOKENS,
+  /**
+   * Session identity carried on the request. Provider families that route by
+   * conversation (opencode-go rejects a request without `x-opencode-session`
+   * with 400 MissingSessionID) refuse an auxiliary call that omits it, which is
+   * why learning showed nothing but `empty (error)`. Callers pass the real
+   * session when they have one and a stable plugin-scoped label otherwise.
+   */
+  sessionId: string = NAMESPACE,
 ): Promise<CompletionResult> {
-  const call = await ctx.llm.prepareCall({ provider: route.provider, model: route.model, maxTokens }, signal)
-  signal.throwIfAborted()
   const assembler = new BlockAssembler()
-  for await (const chunk of call.stream({
-    ...call.config, system,
-    messages: [createUserMessage({ content: [{ type: 'text', text: JSON.stringify(input) }], source: { kind: NAMESPACE } })],
-    purpose, signal,
-  })) {
+  try {
+    const call = await ctx.llm.prepareCall({ provider: route.provider, model: route.model, maxTokens }, signal)
     signal.throwIfAborted()
-    assembler.push(chunk)
+    for await (const chunk of call.stream({
+      ...call.config, sessionId: sessionId as never, system,
+      messages: [createUserMessage({ content: [{ type: 'text', text: JSON.stringify(input) }], source: { kind: NAMESPACE } })],
+      purpose, signal,
+    })) {
+      signal.throwIfAborted()
+      assembler.push(chunk)
+    }
+    signal.throwIfAborted()
+  } catch (error) {
+    // A thrown transport/provider failure is the common case behind an empty
+    // answer; keep its reason instead of reporting "empty (error)".
+    if (signal.aborted) return { text: '', finish: 'aborted' }
+    return { text: '', finish: 'error', error: describe(error) }
   }
-  signal.throwIfAborted()
-  const finish = assembler.finish.kind
+  const finish = assembler.finish
+  if (finish.kind === 'error') return { text: '', finish: 'error', error: describeFailure(finish.failure) }
+  if (finish.kind === 'aborted') return { text: '', finish: 'aborted' }
   const text = assembler.blocks().filter(block => block.type === 'text').map(block => block.text).join('').trim()
-  if (finish === 'aborted' || finish === 'error') return { text: '', finish }
-  return { text, finish }
+  return { text, finish: finish.kind }
+}
+
+/** Short, credential-free text for one thrown failure. */
+function describe(error: unknown): string {
+  const text = error instanceof Error ? error.message : String(error)
+  return text.replace(/\s+/gu, ' ').slice(0, 300)
+}
+
+/** Short provider-neutral text for one streamed `finish: error`. */
+function describeFailure(failure: { code?: string; message?: string; status?: number }): string {
+  const code = failure.code ?? 'error'
+  const status = typeof failure.status === 'number' ? ` (HTTP ${failure.status})` : ''
+  const message = (failure.message ?? '').replace(/\s+/gu, ' ').slice(0, 240)
+  return `${code}${status}${message === '' ? '' : `: ${message}`}`
 }
