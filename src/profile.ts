@@ -8,7 +8,7 @@ export const NAMESPACE = 'starhub-user-profile'
 export const DIMENSIONS = ['communication', 'learning', 'collaboration', 'workflow', 'decision'] as const
 export const MAX_TRAITS = 60
 export const MAX_TRAIT_LENGTH = 180
-const MAX_CONTEXT_LENGTH = 2_400
+const MAX_CONTEXT_LENGTH = 1_600
 
 export { normalizeTrait }
 

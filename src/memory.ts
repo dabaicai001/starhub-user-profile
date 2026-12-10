@@ -18,10 +18,15 @@ export type MemoryKind = typeof MEMORY_KINDS[number]
 
 export const MAX_MEMORIES = 200
 export const MAX_MEMORY_TEXT = 240
+/** Retrieval budget per prompt: the whole point is to stay small. */
+const MAX_INJECT = 5
+const MAX_INJECT_CHARS = 800
+/** Above this many stored entries the background job consolidates them. */
+export const MEMORY_COMPACT_AT = 60
+/** Target size after one consolidation pass. */
+export const MEMORY_COMPACT_TO = 40
 const MAX_TAGS = 8
 const MAX_TAG = 40
-const MAX_INJECT = 6
-const MAX_INJECT_CHARS = 1_200
 
 const clean = /^[^\p{Cc}\p{Cf}]+$/u
 

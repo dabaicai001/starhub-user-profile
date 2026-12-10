@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
-import { installSshSummary, MAX_INVENTORY, mergeSummary, normalizeLine, parseChanges } from '../src/host/ssh.ts'
+import { installSshSummary, MAX_INVENTORY, mergeSummary, normalizeLine, parseChanges, renderSummaryContext } from '../src/host/ssh.ts'
 
 interface FakeConnection {
   assetId: string
@@ -179,6 +179,24 @@ test('a truncated answer still records the facts it did return', async () => {
   fake.connect(connection((_expected, document) => { fake.writes.push(document) }))
   await fake.run({ user: '这台服务器是预发布环境', observations: [] })
   assert.equal(fake.writes.length, 1)
+})
+
+test('the attached summary stays inside its prompt budget', () => {
+  const inventory = Object.fromEntries(Array.from({ length: 30 }, (_, index) =>
+    [`/srv/app/dir-${index}`, `${'运维说明'.repeat(12)} ${index}`]))
+  const text = renderSummaryContext({
+    facts: { purpose: '预发布环境', environment: 'CentOS 7', deployment: '裸进程', maintenance: 'crontab 每 30 分钟' },
+    inventory,
+    inferred: { '/srv/app/x': 'likely 发布脚本' },
+  })
+  assert.ok(text.length <= 1_700, `budget exceeded: ${text.length}`)
+  assert.match(text, /inventory \(key paths\)/)
+  assert.ok(!text.includes('/srv/app/dir-0'), 'the oldest entries are the ones dropped')
+  assert.match(text, /~\/\.starhub\/server-profile\.json/)
+})
+
+test('a summary with nothing usable renders no context', () => {
+  assert.equal(renderSummaryContext({ facts: {}, inventory: {} }), '')
 })
 
 test('an empty answer keeps the existing file and leaves a trace', async () => {
