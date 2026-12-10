@@ -39,6 +39,7 @@ test('model changes survive line breaks, unknown keys and sizes above the old ca
   assert.deepEqual(parseChanges(answer), {
     facts: { purpose: '预发布 环境' },
     inventory: { '/srv/app/scripts': '发布与 回滚脚本' },
+    inferred: {},
   })
 
   const bulky = JSON.stringify({
@@ -168,7 +169,7 @@ test('a completed SSH turn writes the summary through a replacement connection',
   })
   assert.equal(fake.writes.length, 1)
   const saved = JSON.parse(fake.writes[0]!) as { version: number; facts: { purpose: string } }
-  assert.equal(saved.version, 2)
+  assert.equal(saved.version, 3)
   assert.equal(saved.facts.purpose, '预发布环境')
   assert.deepEqual(fake.warnings, [])
 })

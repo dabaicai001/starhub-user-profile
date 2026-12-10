@@ -200,6 +200,7 @@ test('inventory keeps path topics and only drops credential-looking entries', ()
       '/srv/mall': '商城订单服务目录',
       '/srv/app/order': '商城订单金额计算脚本',
     },
+    inferred: {},
   })
 })
 
@@ -211,8 +212,9 @@ test('version 1 summaries migrate to facts only', () => {
   assert.deepEqual(parseSummary(raw), {
     facts: { purpose: '用于账单主体相关数据的预演', deployment: '日志在 /var/log/app' },
     inventory: {},
+    inferred: {},
   })
-  assert.deepEqual(parseSummary(null), { facts: {}, inventory: {} })
+  assert.deepEqual(parseSummary(null), { facts: {}, inventory: {}, inferred: {} })
 })
 
 test('mergeSummary updates topics and caps the inventory', () => {

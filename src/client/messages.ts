@@ -32,6 +32,15 @@ const zh = {
   invalid: '画像数据格式无效，请检查 DSH 配置。', readOnly: '此 DSH 配置为只读。',
   validation: '请输入不重复的单行特质，或先删除已有条目以腾出空间。',
   conflict: '画像刚刚更新。请查看最新条目后重试。', failed: '无法保存画像，请重试。', saved: '已保存',
+  memoryTitle: '长期记忆',
+  memoryIntro: '与画像分开：画像描述你是谁，记忆记录项目、服务器、约定与决定。只有与当前问题相关时才会注入。',
+  memoryEmpty: '还没有记忆', memoryEmptyHint: '开启「在对话中使用画像」后，每轮结束会后台提取可复用的记忆；也可以在这里手动添加。',
+  memoryAdd: '添加记忆', memorySearch: '搜索记忆', memoryDelete: '删除', memoryCount: (n: number) => `共 ${n} 条`,
+  memoryManualHint: '记忆会保存在当前 Profile，只在本机使用。',
+  memoryKind: { fact: '事实', preference: '偏好', project: '项目', server: '服务器', task: '任务' },
+  learningTitle: '最近一次记忆学习', learningIdle: '尚未运行', learningRunning: '正在提取…',
+  learningDone: (n: number) => `已新增 ${n} 条记忆`, learningFailed: (reason: string) => `失败：${reason}`,
+  learningSkipped: (reason: string) => `已跳过：${reason === 'edited' ? '画像刚被手动修改' : '画像未启用'}`,
 }
 
 const en: typeof zh = {
@@ -68,6 +77,15 @@ const en: typeof zh = {
   invalid: 'The profile data is invalid. Check the DSH configuration.', readOnly: 'This DSH configuration is read-only.',
   validation: 'Enter a unique, single-line trait or remove an existing trait to make room.',
   conflict: 'The profile changed. Review the latest traits and try again.', failed: 'Could not save the profile. Try again.', saved: 'Saved',
+  memoryTitle: 'Long-term memory',
+  memoryIntro: 'Separate from the profile: traits describe who you are, memories record projects, servers, conventions and decisions. They are injected only when relevant to the current request.',
+  memoryEmpty: 'No memories yet', memoryEmptyHint: 'With "Use the profile in conversations" on, each turn ends with a background extraction of reusable memories. You can also add one here.',
+  memoryAdd: 'Add memory', memorySearch: 'Search memories', memoryDelete: 'Delete', memoryCount: (n: number) => `${n} total`,
+  memoryManualHint: 'Memories are stored in this Profile and stay on this machine.',
+  memoryKind: { fact: 'Fact', preference: 'Preference', project: 'Project', server: 'Server', task: 'Task' },
+  learningTitle: 'Last memory extraction', learningIdle: 'Not run yet', learningRunning: 'Extracting…',
+  learningDone: (n: number) => `${n} memories added`, learningFailed: (reason: string) => `Failed: ${reason}`,
+  learningSkipped: (reason: string) => `Skipped: ${reason === 'edited' ? 'the profile was edited' : 'the profile is off'}`,
 }
 
 export function messages(language: string) {

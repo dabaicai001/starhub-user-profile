@@ -1,24 +1,39 @@
 {
   "name": "@starhub/dsh-user-profile",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "description": "A standalone DeepSeek Harness plugin for learning and editing AI user profile traits",
   "type": "module",
   "repository": "github:dabaicai001/starhub-user-profile",
-  "keywords": ["dsh", "dsh-plugin", "starhub", "user-profile"],
-  "engines": { "dsh": ">=0.2.2-rc.3" },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "starhub",
+    "user-profile"
+  ],
+  "engines": {
+    "dsh": ">=0.2.2-rc.3"
+  },
   "exports": {
     ".": "./dist/host.js",
     "./client": "./dist/client.js",
     "./package.json": "./package.json"
   },
   "dsh": {
-    "bundle": { "patch": "./cordis.patch.yml" },
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
     "client": {
       "platform": "web",
-      "inject": ["@deepseek-ai/dsh-client-locale", "@deepseek-ai/dsh-client-ui-settings"]
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-settings"
+      ]
     }
   },
-  "files": ["dist/*.js", "cordis.patch.yml"],
+  "files": [
+    "dist/*.js",
+    "cordis.patch.yml"
+  ],
   "scripts": {
     "build": "tsc --noEmit && node scripts/build.mjs",
     "test": "node --disable-warning=ExperimentalWarning --test tests/*.test.ts",

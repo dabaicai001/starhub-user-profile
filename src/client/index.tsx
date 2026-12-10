@@ -5,11 +5,22 @@ import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { decodeProfile, DIMENSIONS, manualChange, MAX_TRAIT_LENGTH, NAMESPACE, renderProfile, saveTrait } from '../profile.ts'
 import type { Dimension, Profile, Trait } from '../profile.ts'
+import { manualMemory, MEMORY_KINDS } from '../memory.ts'
+import type { MemoryKind } from '../memory.ts'
 import type { HistoryStatus } from '../host/history.ts'
 import { messages } from './messages.ts'
 import style from './settings.module.css'
 
 const HISTORY_URL = '/starhub-user-profile/history'
+const LEARNING_URL = '/starhub-user-profile/learning'
+
+interface LearningStatus {
+  state: 'idle' | 'running' | 'done' | 'skipped' | 'failed'
+  at: number
+  added: number
+  reason?: string
+  memories?: number
+}
 
 interface Draft {
   dimension: Dimension
@@ -76,9 +87,24 @@ function Settings({ form, language }: SettingsProps) {
   const [job, setJob] = useState<HistoryStatus>()
   const [starting, setStarting] = useState(false)
   const [historyUnavailable, setHistoryUnavailable] = useState(false)
+  const [learning, setLearning] = useState<LearningStatus>()
+  const [memoryQuery, setMemoryQuery] = useState('')
+  const [memoryDraft, setMemoryDraft] = useState<{ text: string; kind: MemoryKind }>()
   const draftInput = useRef<HTMLInputElement>(null)
   const draftOpen = draft !== undefined
   useEffect(() => { if (draftOpen) draftInput.current?.focus() }, [draftOpen])
+
+  const readLearning = useCallback(async () => {
+    try {
+      const response = await fetch(LEARNING_URL, { credentials: 'same-origin', cache: 'no-store' })
+      if (response.ok) setLearning(await response.json() as LearningStatus)
+    } catch { /* the status line is optional */ }
+  }, [])
+  useEffect(() => { void readLearning() }, [readLearning])
+  useEffect(() => {
+    const timer = setInterval(() => { void readLearning() }, 5_000)
+    return () => clearInterval(timer)
+  }, [readLearning])
 
   const readJob = useCallback(async () => {
     try {
@@ -105,6 +131,20 @@ function Settings({ form, language }: SettingsProps) {
   const preview = renderProfile(profile)
   const visibleTraits = profile.traits.filter(trait => filter === 'all' || trait.dimension === filter)
   const percent = job && job.total > 0 ? Math.min(100, Math.round(job.processed / job.total * 100)) : 0
+  const memories = profile.memories ?? []
+  const normalizedQuery = memoryQuery.trim().toLowerCase()
+  const visibleMemories = normalizedQuery === ''
+    ? memories
+    : memories.filter(memory => `${memory.text} ${memory.tags.join(' ')}`.toLowerCase().includes(normalizedQuery))
+  const learningText = learning === undefined || learning.state === 'idle'
+    ? copy.learningIdle
+    : learning.state === 'running'
+      ? copy.learningRunning
+      : learning.state === 'done'
+        ? copy.learningDone(learning.added)
+        : learning.state === 'skipped'
+          ? copy.learningSkipped(learning.reason ?? 'disabled')
+          : copy.learningFailed(learning.reason ?? 'unknown')
 
   async function postHistory(action: 'start' | 'cancel'): Promise<void> {
     try {
@@ -276,6 +316,78 @@ function Settings({ form, language }: SettingsProps) {
           </ul>
         </section>
       })}
+    </section>
+
+    <section className={style.traitSection} aria-labelledby={`${id}-memory`}>
+      <header className={style.traitHeader}>
+        <h3 id={`${id}-memory`}>{copy.memoryTitle}</h3>
+        <button type="button" className={`${style.button} ${style.primary}`} disabled={disabled || memoryDraft !== undefined}
+          onClick={() => setMemoryDraft({ text: '', kind: 'fact' })}>
+          <span aria-hidden="true" className={style.plus}>+</span>{copy.memoryAdd}
+        </button>
+      </header>
+      <p className={style.muted}>{copy.memoryIntro}</p>
+      <div className={style.historyMeta}>
+        <span role="status">{copy.learningTitle}: {learningText}</span>
+        <span className={style.muted}>{copy.memoryCount(memories.length)}</span>
+      </div>
+      <div className={style.fields}>
+        <label>{copy.memorySearch}
+          <input value={memoryQuery} disabled={disabled}
+            onChange={event => setMemoryQuery(event.currentTarget.value)} />
+        </label>
+      </div>
+      {memoryDraft && <form className={style.editor} onSubmit={event => {
+        event.preventDefault()
+        const text = memoryDraft.text.trim()
+        if (text === '') { setError(copy.validation); return }
+        void write(manualChange(profile, { memories: [...memories, manualMemory(text, memoryDraft.kind)] })).then(ok => {
+          if (!ok) return
+          setMemoryDraft(undefined)
+          void readLearning()
+        })
+      }}>
+        <h4>{copy.memoryAdd}</h4>
+        <div className={style.fields}>
+          <label>{copy.dimension}
+            <select value={memoryDraft.kind} disabled={disabled} onChange={event => {
+              const kind = MEMORY_KINDS.find(value => value === event.target.value)
+              if (kind) setMemoryDraft({ ...memoryDraft, kind })
+            }}>{MEMORY_KINDS.map(kind =>
+              <option key={kind} value={kind}>{copy.memoryKind[kind]}</option>)}</select>
+          </label>
+          <label>{copy.description}
+            <input value={memoryDraft.text} disabled={disabled} required maxLength={240}
+              onChange={event => setMemoryDraft({ ...memoryDraft, text: event.currentTarget.value })} />
+          </label>
+        </div>
+        <p className={style.muted}>{copy.memoryManualHint}</p>
+        <div className={`${style.actions} ${style.editorActions}`}>
+          <button type="button" className={style.button} disabled={saving} onClick={() => setMemoryDraft(undefined)}>{copy.cancel}</button>
+          <button type="submit" className={`${style.button} ${style.primary}`} disabled={disabled}>{copy.save}</button>
+        </div>
+      </form>}
+      {visibleMemories.length === 0
+        ? <div className={style.emptyState}>
+          <p>{copy.memoryEmpty}</p>
+          <p className={style.muted}>{copy.memoryEmptyHint}</p>
+        </div>
+        : <ul className={style.traits}>
+          {visibleMemories.map(memory => <li key={memory.id}>
+            <div className={style.traitBody}>
+              <p>{memory.text}</p>
+              <div className={style.traitMeta}>
+                <small>{copy.memoryKind[memory.kind]} · {copy.sources[memory.source]} · {new Date(memory.updatedAt).toLocaleString(language)}</small>
+              </div>
+            </div>
+            <div className={style.actions}>
+              <button type="button" className={`${style.subtle} ${style.danger}`} disabled={disabled}
+                onClick={() => void write(manualChange(profile, {
+                  memories: memories.filter(item => item.id !== memory.id),
+                }))}>{copy.memoryDelete}</button>
+            </div>
+          </li>)}
+        </ul>}
     </section>
 
     <details className={style.preview}>

@@ -36,13 +36,25 @@ const inventorySchema = z.record(inventoryKey, inventoryNote)
 const storedSchema = z.union([
   z.object({ version: z.literal(1), facts: factsSchema }),
   z.object({ version: z.literal(2), facts: factsSchema, inventory: inventorySchema.optional() }),
+  z.object({
+    version: z.literal(3),
+    facts: factsSchema,
+    inventory: inventorySchema.optional(),
+    inferred: inventorySchema.optional(),
+  }),
 ])
-const changesSchema = z.object({ facts: factsSchema.optional(), inventory: inventorySchema.optional() })
+const changesSchema = z.object({
+  facts: factsSchema.optional(),
+  inventory: inventorySchema.optional(),
+  inferred: inventorySchema.optional(),
+})
 
-/** One server's durable operational knowledge; version 2 adds the keyed inventory. */
+/** One server's durable operational knowledge; version 3 adds inferred entries. */
 export interface ServerSummary {
   facts: ServerFacts
   inventory: Record<string, string>
+  /** Conclusions drawn from the material, kept apart from stated facts. */
+  inferred?: Record<string, string>
 }
 
 type ServerChanges = ServerSummary
@@ -53,6 +65,61 @@ const MAX_BYTES = 8192
 /** Accepted size of one model answer: the summary itself is capped on merge. */
 const MAX_CHANGES = 12_000
 const SSH_TOOL = /^(?:ssh|sftp)_/u
+
+/** Material bounds: one turn may run many commands, the summary call may not. */
+const MAX_COMMANDS = 12
+const MAX_OUTPUTS = 10
+const MAX_OUTPUT_LINE = 300
+const MAX_OUTPUT_CHARS = 2_400
+
+/** Short, credential-free message of an unknown failure. */
+function message(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+/**
+ * One readable line for an SSH/SFTP call, keeping only the operational
+ * arguments a summary can use (command text, path, pattern, target host).
+ * @param name - tool name, such as `ssh_exec` or `sftp_list`.
+ * @param raw - the tool arguments exactly as the model produced them.
+ * @returns the line, or `undefined` when the arguments carry nothing usable.
+ */
+export function describeCall(name: string, raw: string): string | undefined {
+  let parsed: unknown
+  try { parsed = JSON.parse(raw) } catch { return undefined }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return undefined
+  const record = parsed as Record<string, unknown>
+  const pick = ['command', 'path', 'remotePath', 'pattern', 'remoteDir', 'name']
+    .map(key => record[key])
+    .find((value): value is string => typeof value === 'string' && value.trim() !== '')
+  if (pick === undefined) return undefined
+  const text = pick.replace(/\s+/gu, ' ').trim().slice(0, MAX_OUTPUT_LINE)
+  if (hasSecret(text)) return undefined
+  return `${name}: ${text}`
+}
+
+/**
+ * Bounded prose lines from one SSH tool result. Long listings are trimmed and
+ * credential-looking lines dropped; raw bytes and JSON blobs stay out.
+ * @param result - the tool-result message answering an SSH/SFTP call.
+ * @returns up to a few short lines, or nothing when the output is unusable.
+ */
+export function toolResultLines(result: { content: readonly { type: string; text?: string }[] }): string[] {
+  const content = result.content.filter(block => block.type === 'text')
+    .map(block => block.text ?? '').join('\n')
+  if (content.length === 0) return []
+  const lines: string[] = []
+  let length = 0
+  for (const line of content.split(/\r?\n/u)) {
+    const text = line.replace(/\s+/gu, ' ').trim()
+    if (text === '' || text.length > MAX_OUTPUT_LINE || hasSecret(text)) continue
+    if (length + text.length > MAX_OUTPUT_CHARS) break
+    lines.push(text)
+    length += text.length + 1
+    if (lines.length >= MAX_OUTPUTS) break
+  }
+  return lines
+}
 
 /** Per-phase budgets: a stalled read must not eat the model's time. */
 const READ_TIMEOUT_MS = 8_000
@@ -72,10 +139,10 @@ function warn(message: string): void {
 }
 
 const INSTRUCTION = `You generate the durable summary of one SSH server. Follow this content contract exactly; the summary is stored on the server and reused later.
-Return only a JSON object shaped as {"facts":{"purpose"?:string,"environment"?:string,"deployment"?:string,"maintenance"?:string},"inventory":{"<topic>":"<one short line>"}}.
-Record ONLY this server's operational information: directory layout and which scripts live where, each script's operational purpose, service/process names, listening ports, config and log file locations, scheduled jobs, and restart/backup procedures at a descriptive level. Use the absolute path as the topic for a directory, script, log or config file; use service:<name>, port:<n> or cron:<name> for other topics. inventory is a keyed map; update an entry by reusing its exact topic key.
-Never record business data or business logic: order/pricing/amount/settlement/commission calculations, financial totals, customer or product data, business rules, SQL formulas, or business workflow details. If an observation mixes both, keep only its operational part. Describe a script's operational role, not what business it computes.
-notes are the user's own statements in this turn; observations are the assistant's conclusions after using the server through SSH in this turn; before is the summary already stored on the server. Omit anything already present in before with the same meaning. Do not copy credentials, private user data, raw commands, long file contents, or facts about other machines. If nothing new is confirmed, return {}.`
+Return only a JSON object shaped as {"facts":{"purpose"?:string,"environment"?:string,"deployment"?:string,"maintenance"?:string},"inventory":{"<topic>":"<one short line>"},"inferred":{"<topic>":"<one short line>"}}.
+Record the operational shape of this server: directory layout and which scripts live where, each script's operational purpose, service/process names, listening ports, config and log file locations, scheduled jobs, and restart/backup procedures at a descriptive level. Use the absolute path as the topic for a directory, script, log or config file; use service:<name>, port:<n> or cron:<name> for other topics. inventory is a keyed map; update an entry by reusing its exact topic key.
+inferred holds conclusions you reached by reading the server yourself: what a directory most likely holds from its file names, which role a process or unit plays from its command line, what a config file configures. State each as a short, hedged line ("likely release scripts (deploy.sh, rollback.sh)") so a later reader knows it was inferred rather than told. Move an entry from inferred to inventory once the material states it directly.
+commands are the SSH/SFTP calls you ran this turn and outputs are their results; notes are the user's own statements; observations are your written conclusions; before is the summary already stored on the server. Omit anything already present in before with the same meaning. Do not copy credentials, private user data, long file contents, or facts about other machines. If the turn adds nothing durable, return {}.`
 
 /**
  * Authored server lines, keeping inline-code contents (paths and file names are
@@ -190,16 +257,18 @@ export function overlapsFact(previous: string, next: string): boolean {
   return union > 0 && common / union >= 0.8
 }
 
-/** Write only when at least one field or inventory topic adds a genuinely new fact. */
+/** Write only when at least one field, inventory topic or inference adds something new. */
 export function materiallyChanged(before: ServerSummary, changes: ServerChanges): boolean {
   for (const [key, value] of Object.entries(changes.facts)) {
     if (value === undefined) continue
     const previous = before.facts[key as keyof ServerFacts]
     if (previous === undefined || !overlapsFact(previous, value)) return true
   }
-  for (const [key, value] of Object.entries(changes.inventory)) {
-    const previous = before.inventory[key]
-    if (previous === undefined || !overlapsFact(previous, value)) return true
+  for (const source of [changes.inventory ?? {}, changes.inferred ?? {}] as const) {
+    for (const [key, value] of Object.entries(source)) {
+      const previous = before.inventory[key] ?? before.inferred?.[key]
+      if (previous === undefined || !overlapsFact(previous, value)) return true
+    }
   }
   return false
 }
@@ -209,17 +278,34 @@ export function mergeSummary(before: ServerSummary, changes: ServerChanges): Ser
   const merged: ServerSummary = {
     facts: { ...before.facts, ...changes.facts },
     inventory: { ...before.inventory, ...changes.inventory },
+    inferred: { ...before.inferred, ...changes.inferred },
   }
+  const inferred = { ...before.inferred, ...changes.inferred }
+  // A topic promoted to a stated fact must not linger as an inference.
+  for (const key of Object.keys(merged.inventory)) Reflect.deleteProperty(inferred, key)
   const keys = Object.keys(merged.inventory)
   if (keys.length > MAX_INVENTORY) {
     merged.inventory = Object.fromEntries(keys.slice(-MAX_INVENTORY).map(key => [key, merged.inventory[key] ?? '']))
   }
-  while (Object.keys(merged.inventory).length > 0 &&
-    Buffer.byteLength(JSON.stringify({ version: 2, facts: merged.facts, inventory: merged.inventory }), 'utf8') > MAX_BYTES) {
+  const inferredKeys = Object.keys(inferred)
+  if (inferredKeys.length > MAX_INVENTORY) {
+    const kept = inferredKeys.slice(-MAX_INVENTORY)
+    for (const key of Object.keys(inferred)) if (!kept.includes(key)) Reflect.deleteProperty(inferred, key)
+  }
+  const document = () => JSON.stringify({
+    version: 3, facts: merged.facts, inventory: merged.inventory, inferred,
+  })
+  while (Object.keys(inferred).length > 0 && Buffer.byteLength(document(), 'utf8') > MAX_BYTES) {
+    const oldest = Object.keys(inferred)[0]
+    if (oldest === undefined) break
+    Reflect.deleteProperty(inferred, oldest)
+  }
+  while (Object.keys(merged.inventory).length > 0 && Buffer.byteLength(document(), 'utf8') > MAX_BYTES) {
     const oldest = Object.keys(merged.inventory)[0]
     if (oldest === undefined) break
-    delete merged.inventory[oldest]
+    Reflect.deleteProperty(merged.inventory, oldest)
   }
+  merged.inferred = inferred
   return merged
 }
 
@@ -243,17 +329,22 @@ function scrubInventory(inventory: Record<string, string>): Record<string, strin
 
 /** Drop credentials from anything read or proposed; content policy lives in the generation instruction. */
 function scrubSummary(summary: ServerSummary): ServerSummary {
-  return { facts: scrubFacts(summary.facts), inventory: scrubInventory(summary.inventory) }
+  return {
+    facts: scrubFacts(summary.facts),
+    inventory: scrubInventory(summary.inventory),
+    inferred: scrubInventory(summary.inferred ?? {}),
+  }
 }
 
-/** Read v1 (facts only) or v2 (facts + inventory), dropping credential-looking values. */
+/** Read v1 (facts only), v2 (facts + inventory) or v3 (facts + inventory + inferred). */
 export function parseSummary(raw: string | null): ServerSummary | undefined {
-  if (raw === null) return { facts: {}, inventory: {} }
+  if (raw === null) return { facts: {}, inventory: {}, inferred: {} }
   try {
     const parsed = storedSchema.safeParse(JSON.parse(raw))
     if (!parsed.success) return undefined
-    const inventory = parsed.data.version === 2 ? parsed.data.inventory ?? {} : {}
-    return scrubSummary({ facts: parsed.data.facts, inventory })
+    const inventory = parsed.data.version === 1 ? {} : parsed.data.inventory ?? {}
+    const inferred = parsed.data.version === 3 ? parsed.data.inferred ?? {} : {}
+    return scrubSummary({ facts: parsed.data.facts, inventory, inferred })
   } catch { return undefined }
 }
 
@@ -275,10 +366,15 @@ export function parseChanges(output: string): ServerChanges | undefined {
     const record = parsed as Record<string, unknown>
     const facts = record.facts === undefined ? {} : normalizeRecord(record.facts)
     const inventory = record.inventory === undefined ? {} : normalizeRecord(record.inventory)
-    if (facts === undefined || inventory === undefined) return undefined
-    const result = changesSchema.safeParse({ facts, inventory })
+    const inferred = record.inferred === undefined ? {} : normalizeRecord(record.inferred)
+    if (facts === undefined || inventory === undefined || inferred === undefined) return undefined
+    const result = changesSchema.safeParse({ facts, inventory, inferred })
     if (!result.success) return undefined
-    return scrubSummary({ facts: result.data.facts ?? {}, inventory: result.data.inventory ?? {} })
+    return scrubSummary({
+      facts: result.data.facts ?? {},
+      inventory: result.data.inventory ?? {},
+      inferred: result.data.inferred ?? {},
+    })
   } catch { return undefined }
 }
 
@@ -291,6 +387,12 @@ interface SshTurn {
   snapshot?: string
   notes: string[]
   observations: string[]
+  /** One line per SSH/SFTP call the assistant ran this turn. */
+  commands: string[]
+  /** Bounded excerpts of those calls' results. */
+  outputs: string[]
+  /** Call ids issued by SSH/SFTP tools, so only their results are collected. */
+  sshCalls: Set<string>
   usedSsh: boolean
 }
 
@@ -300,6 +402,8 @@ interface SummaryJob {
   readonly terminalSessionId?: string
   readonly notes: string[]
   readonly observations: string[]
+  readonly commands: string[]
+  readonly outputs: string[]
   readonly route: Route
   readonly lifetime: AbortSignal
 }
@@ -338,7 +442,11 @@ export function installSshSummary(ctx: Context, enabled: () => boolean): void {
     void connection.read(signal).then(raw => {
       const summary = parseSummary(raw)
       if (!signal.aborted && summary && !cache.has(connection)) cache.set(connection, summary)
-    }, () => {})
+    }, (error: unknown) => {
+      // A missed pre-read is not fatal, but it must be visible: silence here is
+      // what let "~/.starhub never appears" stay undiagnosed.
+      if (!signal.aborted) warn(`预读远端摘要失败(资产 ${connection.assetId}):${message(error)}`)
+    })
   }
 
   function syncSwitch(): void {
@@ -389,7 +497,7 @@ export function installSshSummary(ctx: Context, enabled: () => boolean): void {
       cache.set(connection, before)
       const answer = await phase(job.lifetime, MODEL_TIMEOUT_MS, signal => complete(
         ctx, job.route, INSTRUCTION,
-        { before, notes: job.notes, observations: job.observations },
+        { before, notes: job.notes, observations: job.observations, commands: job.commands, outputs: job.outputs },
         signal, SSH_SUMMARY_SERVICE, SUMMARY_MAX_TOKENS,
       ))
       if (answer.text === '') {
@@ -401,9 +509,15 @@ export function installSshSummary(ctx: Context, enabled: () => boolean): void {
         warn(`模型结论不是合法摘要(finish=${answer.finish}, 长度 ${answer.text.length}, 资产 ${job.assetId})`)
         return
       }
-      if (job.lifetime !== controller?.signal || !enabled() || !materiallyChanged(before, changes)) return
+      if (job.lifetime !== controller?.signal || !enabled()) return
+      if (!materiallyChanged(before, changes)) {
+        warn(`本轮材料与已存摘要无差异,跳过写入(资产 ${job.assetId}, 命令 ${job.commands.length} 条)`)
+        return
+      }
       const summary = mergeSummary(before, changes)
-      const document = JSON.stringify({ version: 2, facts: summary.facts, inventory: summary.inventory })
+      const document = JSON.stringify({
+        version: 3, facts: summary.facts, inventory: summary.inventory, inferred: summary.inferred,
+      })
       const saved = await phase(job.lifetime, WRITE_TIMEOUT_MS, signal => connection.write(raw, document, signal))
       if (saved) cache.set(connection, summary)
       else warn(`远端摘要未能写入(文件已被另一连接修改或连接已断开,资产 ${job.assetId})`)
@@ -459,7 +573,10 @@ export function installSshSummary(ctx: Context, enabled: () => boolean): void {
   ctx.on('session/event', (session, event) => {
     if (session.header.origin === 'subagent') return
     if (event.type === 'turn/start' && controller && enabled()) {
-      turns.set(session, { lifetime: controller.signal, notes: [], observations: [], usedSsh: false })
+      turns.set(session, {
+        lifetime: controller.signal, notes: [], observations: [], commands: [], outputs: [],
+        sshCalls: new Set(), usedSsh: false,
+      })
       return
     }
     const turn = turns.get(session)
@@ -469,17 +586,30 @@ export function installSshSummary(ctx: Context, enabled: () => boolean): void {
     if (!lifetime || lifetime !== turn.lifetime || !enabled()) return
     const agent = ctx.agents.get(session.id)
     if (!agent) return
-    if (event.type === 'user/message' && event.surfaceOp === 'append' && turn.notes.length < 6 && resolveConnection(agent, turn)) {
-      turn.notes.push(...serverNotes(event.data))
+    if (event.type === 'user/message' && event.surfaceOp === 'append') {
+      // Collect the user's own server notes without waiting for a binding: a
+      // later tool call in the same turn still makes them writable.
+      if (turn.notes.length < 6) turn.notes.push(...serverNotes(event.data))
+      resolveConnection(agent, turn)
     } else if (event.type === 'tool/call' && SSH_TOOL.test(event.data.name)) {
       turn.usedSsh = true
+      turn.sshCalls.add(event.data.callId)
+      // Bind as soon as the assistant actually works on a server; preferring a
+      // user-message binding alone is what made "AI ran the commands but nothing
+      // was ever recorded" possible.
+      resolveConnection(agent, turn)
+      const line = describeCall(event.data.name, event.data.arguments)
+      if (line !== undefined && turn.commands.length < MAX_COMMANDS) turn.commands.push(line)
+    } else if (event.type === 'tool/result' && turn.sshCalls.has(event.data.message.toolCallId)) {
+      const excerpt = toolResultLines(event.data.message)
+      if (excerpt.length > 0 && turn.outputs.length < MAX_OUTPUTS) turn.outputs.push(...excerpt)
     } else if (event.type === 'assistant/message' && !event.data.interrupted) {
       // Keep the latest assembled message: the final answer is the most useful
       // summary material, while progress narration is replaced as the turn runs.
       const lines = observationLines(event.data.message)
       if (lines.length > 0) turn.observations = lines
-    } else if (event.type === 'turn/end' && event.data.reason.kind === 'completed' &&
-      turn.bound && (turn.notes.length > 0 || (turn.usedSsh && turn.observations.length > 0))) {
+    } else if (event.type === 'turn/end' && event.data.reason.kind === 'completed' && turn.bound &&
+      (turn.notes.length > 0 || turn.commands.length > 0 || turn.observations.length > 0)) {
       const route = agent.model.current()
       if (!route) return
       const { bound } = turn
@@ -488,10 +618,12 @@ export function installSshSummary(ctx: Context, enabled: () => boolean): void {
         prior.lifetime === lifetime && prior.terminalSessionId === bound.terminalSessionId
       const notes = sameRoute ? [...prior.notes, ...turn.notes].slice(-6) : turn.notes.slice(-6)
       const observations = sameRoute ? [...prior.observations, ...turn.observations].slice(-8) : turn.observations.slice(-8)
+      const commands = sameRoute ? [...prior.commands, ...turn.commands].slice(-MAX_COMMANDS) : turn.commands.slice(-MAX_COMMANDS)
+      const outputs = sameRoute ? [...prior.outputs, ...turn.outputs].slice(-MAX_OUTPUTS) : turn.outputs.slice(-MAX_OUTPUTS)
       jobs.set(bound.assetId, {
         assetId: bound.assetId,
         ...(bound.terminalSessionId === undefined ? {} : { terminalSessionId: bound.terminalSessionId }),
-        notes, observations, route, lifetime,
+        notes, observations, commands, outputs, route, lifetime,
       })
       void ctx.agents.withoutInitiator(() => drain(bound.assetId))
     }

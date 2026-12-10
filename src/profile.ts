@@ -1,11 +1,16 @@
 import { z } from 'zod'
+import { decodeMemories, MAX_MEMORIES, memorySchema } from './memory.ts'
+import type { Memory } from './memory.ts'
+import { normalizeTrait } from './text.ts'
 
 /** Stable identity of the profile entry and settings section. */
 export const NAMESPACE = 'starhub-user-profile'
 export const DIMENSIONS = ['communication', 'learning', 'collaboration', 'workflow', 'decision'] as const
 export const MAX_TRAITS = 60
 export const MAX_TRAIT_LENGTH = 180
-const MAX_CONTEXT_LENGTH = 2400
+const MAX_CONTEXT_LENGTH = 2_400
+
+export { normalizeTrait }
 
 export const traitText = z.string().trim().min(1).max(MAX_TRAIT_LENGTH).regex(/^[^\p{Cc}\p{Cf}]+$/u)
 const traitSchema = z.strictObject({
@@ -20,35 +25,60 @@ const traitSchema = z.strictObject({
   target: z.uuid().optional(),
 })
 
-const documentSchema = z.strictObject({
+const uniqueTraits = (profile: { traits: readonly { id: string }[] }) =>
+  new Set(profile.traits.map(trait => trait.id)).size === profile.traits.length
+
+/** Version 1: traits only. Kept for migration, never written again. */
+const documentV1 = z.strictObject({
   version: z.literal(1),
   enabled: z.boolean(),
   autoLearn: z.boolean(),
   sshSummary: z.boolean().default(false),
   editGeneration: z.number().int().nonnegative(),
   traits: z.array(traitSchema).max(MAX_TRAITS),
-}).refine(profile => new Set(profile.traits.map(trait => trait.id)).size === profile.traits.length)
+}).refine(uniqueTraits)
+
+/**
+ * Version 2: traits plus durable memories. Traits stay the "who the user is"
+ * layer injected every turn; memories are retrieved per message (see
+ * `src/memory.ts`), so adding them here keeps one atomic document and one
+ * settings revision for the whole profile.
+ */
+const documentV2 = z.strictObject({
+  version: z.literal(2),
+  enabled: z.boolean(),
+  autoLearn: z.boolean(),
+  sshSummary: z.boolean().default(false),
+  editGeneration: z.number().int().nonnegative(),
+  traits: z.array(traitSchema).max(MAX_TRAITS),
+  memories: z.array(memorySchema).max(MAX_MEMORIES).default([]),
+}).refine(uniqueTraits)
 
 export type Trait = z.infer<typeof traitSchema>
 export type Dimension = Trait['dimension']
-export type Profile = z.infer<typeof documentSchema>
+export type Profile = z.infer<typeof documentV2>
+export type { Memory }
 
 export const EMPTY_DOCUMENT = JSON.stringify({
-  version: 1, enabled: false, autoLearn: false, sshSummary: false, editGeneration: 0, traits: [],
+  version: 2, enabled: false, autoLearn: false, sshSummary: false, editGeneration: 0, traits: [], memories: [],
 } satisfies Profile)
 
 /** Reject malformed data without treating it as an empty, writable profile. */
 export function decodeProfile(value: unknown): Profile | undefined {
-  if (typeof value !== 'string' || value.length > 80_000) return undefined
-  try {
-    return documentSchema.safeParse(JSON.parse(value)).data
-  } catch {
-    return undefined
-  }
+  if (typeof value !== 'string' || value.length > 400_000) return undefined
+  let parsed: unknown
+  try { parsed = JSON.parse(value) } catch { return undefined }
+  const current = documentV2.safeParse(parsed)
+  if (current.success) return current.data
+  const legacy = documentV1.safeParse(parsed)
+  if (!legacy.success) return undefined
+  const { version: _version, ...rest } = legacy.data
+  return { ...rest, version: 2, memories: [] }
 }
 
-export function normalizeTrait(text: string): string {
-  return text.normalize('NFKC').toLowerCase().replace(/[\s\p{P}]+/gu, '')
+/** Tolerate a stored array whose entries no longer validate. */
+export function memoriesOf(profile: Profile | undefined): Memory[] {
+  return decodeMemories(profile?.memories)
 }
 
 /** Assemble the exact snapshot shared by the host and the settings preview. */
@@ -73,7 +103,10 @@ export function renderProfile(profile: Profile | undefined): string {
 }
 
 /** A manual decision invalidates pending learning based on the previous profile. */
-export function manualChange(profile: Profile, patch: Partial<Pick<Profile, 'enabled' | 'autoLearn' | 'sshSummary' | 'traits'>>): Profile {
+export function manualChange(
+  profile: Profile,
+  patch: Partial<Pick<Profile, 'enabled' | 'autoLearn' | 'sshSummary' | 'traits' | 'memories'>>,
+): Profile {
   return { ...profile, ...patch, editGeneration: profile.editGeneration + 1 }
 }
 
