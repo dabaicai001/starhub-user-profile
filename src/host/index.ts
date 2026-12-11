@@ -406,9 +406,11 @@ export function apply(ctx: Context, config: ConfigValues): void {
     const latest = read()
     const descriptor = ctx.settings.describe().find(entry => entry.ns === NAMESPACE)
     if (!latest?.enabled || !descriptor) return
-    // A pass spans several calls; a manual edit made meanwhile must win.
+    // A pass spans several calls; a manual edit made meanwhile must win. The
+    // turn's own extraction already succeeded, so its status stays as it is and
+    // the next write simply tries the tidy-up again.
     if (latest.editGeneration !== profile.editGeneration) {
-      learningStatus = { state: 'skipped', at: Date.now(), added: 0, reason: 'edited' }
+      console.warn('[starhub-user-profile] Memory compaction skipped: the profile was edited meanwhile.')
       return
     }
     const episodes = all.filter(memory => tierOf(memory) === 'episodic')
@@ -418,7 +420,10 @@ export function apply(ctx: Context, config: ConfigValues): void {
     // A truncated chunk means this route's budget is too tight for the batch:
     // retry later instead of paying for the same split on every write.
     nextCompactAt = truncated > 0 ? Date.now() + COMPACT_BACKOFF_MS : 0
-    learningStatus = { state: 'done', at: Date.now(), added: 0, reason: `compacted ${current.length}→${semantic}` }
+    learningStatus = {
+      state: 'done', at: Date.now(), added: learningStatus.added,
+      reason: `compacted ${current.length}→${semantic}`,
+    }
     console.warn(`[starhub-user-profile] Memories compacted ${current.length}→${semantic}.`)
   }
 

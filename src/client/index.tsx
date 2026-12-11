@@ -143,7 +143,9 @@ function Settings({ form, language }: SettingsProps) {
     : learning.state === 'running'
       ? copy.learningRunning
       : learning.state === 'done'
-        ? copy.learningDone(learning.added)
+        // The background tidy-up reports itself through `reason`, so a pass that
+        // only compacted memories does not read as "added 0 memories".
+        ? `${copy.learningDone(learning.added)}${learning.reason === undefined ? '' : ` · ${learning.reason}`}`
         : learning.state === 'skipped'
           ? copy.learningSkipped(learning.reason ?? 'disabled')
           : copy.learningFailed(learning.reason ?? 'unknown')
