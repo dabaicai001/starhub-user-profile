@@ -1,6 +1,6 @@
 import { z } from 'zod'
 import { normalizeTrait } from './text.ts'
-import { bm25, buildIdf, cluster, cosine, tokens, vectorize } from './vector.ts'
+import { bm25, buildIdf, cluster, cosine, saturate, tokens, vectorize } from './vector.ts'
 
 export { tokens } from './vector.ts'
 
@@ -233,7 +233,7 @@ function fusedScores(entries: readonly Memory[], query: string): Scored[] {
     const document = documentTokens[index] ?? new Set<string>()
     let shared = 0
     for (const token of queryTokens) if (document.has(token)) shared += 1
-    const score = 0.55 * semantic + 0.3 * (keyword[index] ?? 0) + 0.15 * entity
+    const score = 0.55 * semantic + 0.3 * saturate(keyword[index] ?? 0) + 0.15 * entity
     return { memory, semantic, keyword: keyword[index] ?? 0, entity, shared, score }
   })
 }

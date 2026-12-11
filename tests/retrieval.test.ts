@@ -5,7 +5,7 @@ import {
   renderMemories, tierOf, trimMemories,
 } from '../src/memory.ts'
 import type { Memory } from '../src/memory.ts'
-import { bm25, cluster, cosine, similarity, vectorize, buildIdf } from '../src/vector.ts'
+import { bm25, cluster, cosine, saturate, similarity, vectorize, buildIdf } from '../src/vector.ts'
 import { decodeProfile } from '../src/profile.ts'
 
 const DAY = 24 * 3_600_000
@@ -41,10 +41,20 @@ test('similarity is symmetric and the cluster groups near duplicates', () => {
   assert.deepEqual(groups.find(group => group.length === 2), [0, 1])
 })
 
-test('bm25 normalises the best match to one', () => {
+test('bm25 ranks keyword matches without normalising the best one to a constant', () => {
   const scores = bm25(['订单服务用 MySQL', '部署日志在 /var/log'], '订单服务 MySQL')
-  assert.equal(scores[0], 1)
-  assert.ok((scores[1] ?? 0) < 1)
+  assert.ok((scores[0] ?? 0) > (scores[1] ?? 0))
+  assert.ok((scores[1] ?? 0) >= 0)
+  assert.ok(saturate(scores[0] ?? 0) > 0 && saturate(scores[0] ?? 0) < 1)
+  assert.equal(saturate(0), 0)
+})
+
+test('an unrelated query injects nothing instead of the least-bad entry', () => {
+  const memories = [
+    memory('订单服务用 MySQL 和 Redis', { kind: 'project' }),
+    memory('部署日志在 /var/log/app', { kind: 'server' }),
+  ]
+  assert.deepEqual(rankMemories(memories, '今天天气不错'), [])
 })
 
 test('unrelated entries are filtered by the fused threshold', () => {

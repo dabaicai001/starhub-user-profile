@@ -118,10 +118,12 @@ export function similarity(left: string, right: string): number {
 }
 
 /**
- * Okapi BM25 over a small corpus, normalised so the best document scores 1.
+ * Okapi BM25 over a small corpus. Scores stay unbounded on purpose: normalising
+ * to the best document would let every query pass an absolute threshold, because
+ * the top document always scores 1.
  * @param documents - corpus in the same order as the caller's entries.
  * @param query - current user message.
- * @returns one score per document.
+ * @returns one raw score per document.
  */
 export function bm25(documents: readonly string[], query: string): number[] {
   const k1 = 1.2
@@ -134,7 +136,7 @@ export function bm25(documents: readonly string[], query: string): number[] {
     for (const token of new Set(doc)) df.set(token, (df.get(token) ?? 0) + 1)
   }
   const total = tokenised.length
-  const scores = tokenised.map(doc => {
+  return tokenised.map(doc => {
     const frequency = new Map<string, number>()
     for (const token of doc) frequency.set(token, (frequency.get(token) ?? 0) + 1)
     let score = 0
@@ -148,8 +150,16 @@ export function bm25(documents: readonly string[], query: string): number[] {
     }
     return score
   })
-  const best = Math.max(...scores, 0)
-  return best > 0 ? scores.map(score => score / best) : scores
+}
+
+/**
+ * Squash an unbounded keyword score into 0..1 without making the best document
+ * equal to 1 regardless of how weak it is.
+ * @param score - raw BM25 score.
+ * @returns a value in 0..1.
+ */
+export function saturate(score: number): number {
+  return score <= 0 ? 0 : score / (score + 2)
 }
 
 /**
