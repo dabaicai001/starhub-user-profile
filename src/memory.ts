@@ -416,3 +416,55 @@ export function parseMemories(output: string): MemoryProposal[] {
     return []
   }
 }
+
+/** Upper bound for one consolidation answer; the caller still slices to its chunk. */
+const MAX_COMPACT_PROPOSALS = 64
+
+const compactProposalList = z.strictObject({ memories: z.array(memoryProposalSchema).max(MAX_COMPACT_PROPOSALS) })
+
+/**
+ * Decode one consolidation answer. The extraction cap (8 items) must not apply
+ * here: a compaction pass legitimately answers with one line per retained entry,
+ * so a valid 12-item answer used to be thrown away as unparsable and the whole
+ * pass reported a failure that looked like a model problem.
+ *
+ * A truncated answer is still rejected as a whole. Writing the salvaged prefix
+ * would delete every entry the model had not reached yet, which is the opposite
+ * of what a background tidy-up may do.
+ * @param output - model text, optionally wrapped in a code fence.
+ * @returns accepted proposals, possibly empty.
+ */
+export function parseCompactMemories(output: string): MemoryProposal[] {
+  if (output.length > 200_000) return []
+  try {
+    const json = output.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/iu, '$1')
+    return compactProposalList.safeParse(JSON.parse(json)).data?.memories ?? []
+  } catch {
+    return []
+  }
+}
+
+/**
+ * Turn one consolidation answer back into stored entries. Entries the model kept
+ * verbatim keep their id, source and creation time, so a compaction does not
+ * look like a fresh write; rewritten or new lines get a new identity.
+ * @param entries - the chunk that was sent to the model.
+ * @param proposals - accepted answer of that call.
+ * @returns the chunk's replacement, deduplicated by normalized text.
+ */
+export function applyCompaction(entries: readonly Memory[], proposals: readonly MemoryProposal[]): Memory[] {
+  const known = new Map(entries.map(memory => [normalizeTrait(memory.text), memory]))
+  const now = Date.now()
+  const seen = new Set<string>()
+  const next: Memory[] = []
+  for (const proposal of proposals) {
+    const normalized = normalizeTrait(proposal.text)
+    if (normalized === '' || seen.has(normalized)) continue
+    seen.add(normalized)
+    const existing = known.get(normalized)
+    next.push(existing === undefined
+      ? { id: crypto.randomUUID(), ...proposal, tier: 'semantic', source: 'observed', createdAt: now, updatedAt: now }
+      : { ...existing, ...proposal, tier: 'semantic', updatedAt: now })
+  }
+  return next
+}
