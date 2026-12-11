@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { decodeMemories, MAX_MEMORIES, memorySchema } from './memory.ts'
+import { decodeMemories, MAX_EPISODIC, MAX_MEMORIES, memorySchema } from './memory.ts'
 import type { Memory } from './memory.ts'
 import { normalizeTrait } from './text.ts'
 
@@ -61,26 +61,61 @@ const documentV2 = z.strictObject({
   memories: z.array(memorySchema).max(MAX_MEMORIES).default([]),
 }).refine(uniqueTraits)
 
+/**
+ * Version 3: traits plus two-layer memories. `traits` stay the procedural layer
+ * injected every turn; memories are semantic (facts) or episodic (experiences)
+ * and retrieved per message (see `src/memory.ts`). One atomic document keeps the
+ * settings revision semantics unchanged.
+ */
+const documentV3 = z.strictObject({
+  version: z.literal(3),
+  enabled: z.boolean(),
+  autoLearn: z.boolean(),
+  sshSummary: z.boolean().default(false),
+  editGeneration: z.number().int().nonnegative(),
+  traits: z.array(traitSchema).max(MAX_TRAITS),
+  memories: z.array(memorySchema).max(MAX_MEMORIES + MAX_EPISODIC).default([]),
+}).refine(uniqueTraits)
+
 export type Trait = z.infer<typeof traitSchema>
 export type Dimension = Trait['dimension']
-export type Profile = z.infer<typeof documentV2>
+export type Profile = z.infer<typeof documentV3>
 export type { Memory }
 
 export const EMPTY_DOCUMENT = JSON.stringify({
-  version: 2, enabled: false, autoLearn: false, sshSummary: false, editGeneration: 0, traits: [], memories: [],
+  version: 3, enabled: false, autoLearn: false, sshSummary: false, editGeneration: 0, traits: [], memories: [],
 } satisfies Profile)
+
+/**
+ * Add the layer a version 2 entry did not carry: a task was an experience, and
+ * everything else was a fact. `occurredAt` comes from the last update time, which
+ * is the closest available approximation of when it happened.
+ * @param memory - decoded version 2 entry.
+ * @returns the same entry with an explicit tier.
+ */
+function migrateMemory(memory: Memory): Memory {
+  const tier = memory.tier ?? (memory.kind === 'task' ? 'episodic' : 'semantic')
+  return tier === 'episodic'
+    ? { ...memory, tier, occurredAt: memory.occurredAt ?? memory.updatedAt }
+    : { ...memory, tier }
+}
 
 /** Reject malformed data without treating it as an empty, writable profile. */
 export function decodeProfile(value: unknown): Profile | undefined {
   if (typeof value !== 'string' || value.length > 400_000) return undefined
   let parsed: unknown
   try { parsed = JSON.parse(value) } catch { return undefined }
-  const current = documentV2.safeParse(parsed)
+  const current = documentV3.safeParse(parsed)
   if (current.success) return current.data
+  const previous = documentV2.safeParse(parsed)
+  if (previous.success) {
+    const { version: _version, ...rest } = previous.data
+    return { ...rest, version: 3, memories: rest.memories.map(migrateMemory) }
+  }
   const legacy = documentV1.safeParse(parsed)
   if (!legacy.success) return undefined
   const { version: _version, ...rest } = legacy.data
-  return { ...rest, version: 2, memories: [] }
+  return { ...rest, version: 3, memories: [] }
 }
 
 /** Tolerate a stored array whose entries no longer validate. */

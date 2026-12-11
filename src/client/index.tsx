@@ -5,8 +5,8 @@ import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { decodeProfile, DIMENSIONS, manualChange, MAX_TRAIT_LENGTH, NAMESPACE, renderProfile, saveTrait } from '../profile.ts'
 import type { Dimension, Profile, Trait } from '../profile.ts'
-import { manualMemory, MEMORY_KINDS } from '../memory.ts'
-import type { MemoryKind } from '../memory.ts'
+import { manualMemory, MEMORY_KINDS, MEMORY_TIERS, tierOf } from '../memory.ts'
+import type { MemoryKind, MemoryTier } from '../memory.ts'
 import type { HistoryStatus } from '../host/history.ts'
 import { messages } from './messages.ts'
 import style from './settings.module.css'
@@ -90,6 +90,7 @@ function Settings({ form, language }: SettingsProps) {
   const [historyUnavailable, setHistoryUnavailable] = useState(false)
   const [learning, setLearning] = useState<LearningStatus>()
   const [memoryQuery, setMemoryQuery] = useState('')
+  const [memoryTier, setMemoryTier] = useState<MemoryTier | 'all'>('all')
   const [memoryDraft, setMemoryDraft] = useState<{ text: string; kind: MemoryKind }>()
   const draftInput = useRef<HTMLInputElement>(null)
   const draftOpen = draft !== undefined
@@ -134,9 +135,9 @@ function Settings({ form, language }: SettingsProps) {
   const percent = job && job.total > 0 ? Math.min(100, Math.round(job.processed / job.total * 100)) : 0
   const memories = profile.memories ?? []
   const normalizedQuery = memoryQuery.trim().toLowerCase()
-  const visibleMemories = normalizedQuery === ''
-    ? memories
-    : memories.filter(memory => `${memory.text} ${memory.tags.join(' ')}`.toLowerCase().includes(normalizedQuery))
+  const visibleMemories = memories
+    .filter(memory => memoryTier === 'all' || tierOf(memory) === memoryTier)
+    .filter(memory => normalizedQuery === '' || `${memory.text} ${memory.tags.join(' ')}`.toLowerCase().includes(normalizedQuery))
   const learningText = learning === undefined || learning.state === 'idle'
     ? copy.learningIdle
     : learning.state === 'running'
@@ -338,6 +339,12 @@ function Settings({ form, language }: SettingsProps) {
             onChange={event => setMemoryQuery(event.currentTarget.value)} />
         </label>
       </div>
+      <div className={style.filters} role="group" aria-label={copy.memoryTitle}>
+        <button type="button" aria-pressed={memoryTier === 'all'} onClick={() => setMemoryTier('all')}>{copy.all}</button>
+        {MEMORY_TIERS.map(tier => <button key={tier} type="button" aria-pressed={memoryTier === tier}
+          onClick={() => setMemoryTier(tier)}>{copy.memoryTier[tier]}</button>)}
+      </div>
+      <p className={style.muted}>{copy.memoryTierHint}</p>
       {memoryDraft && <form className={style.editor} onSubmit={event => {
         event.preventDefault()
         const text = memoryDraft.text.trim()
@@ -362,7 +369,7 @@ function Settings({ form, language }: SettingsProps) {
               onChange={event => setMemoryDraft({ ...memoryDraft, text: event.currentTarget.value })} />
           </label>
         </div>
-        <p className={style.muted}>{copy.memoryManualHint}</p>
+        <p className={style.muted}>{copy.memoryManualHint} {copy.memoryTierHint}</p>
         <div className={`${style.actions} ${style.editorActions}`}>
           <button type="button" className={style.button} disabled={saving} onClick={() => setMemoryDraft(undefined)}>{copy.cancel}</button>
           <button type="submit" className={`${style.button} ${style.primary}`} disabled={disabled}>{copy.save}</button>
@@ -378,7 +385,13 @@ function Settings({ form, language }: SettingsProps) {
             <div className={style.traitBody}>
               <p>{memory.text}</p>
               <div className={style.traitMeta}>
-                <small>{copy.memoryKind[memory.kind]} · {copy.sources[memory.source]} · {new Date(memory.updatedAt).toLocaleString(language)}</small>
+                <small>
+                  <span className={`${style.badge}${tierOf(memory) === 'episodic' ? ` ${style.candidate}` : ''}`}>
+                    {copy.memoryTier[tierOf(memory)]}
+                  </span>
+                  {copy.memoryKind[memory.kind]} · {copy.sources[memory.source]} · {new Date(memory.occurredAt ?? memory.updatedAt).toLocaleString(language)}
+                  {tierOf(memory) === 'episodic' ? ` · ${copy.memoryOutcome[memory.outcome ?? 'pending']}` : ''}
+                </small>
               </div>
             </div>
             <div className={style.actions}>
