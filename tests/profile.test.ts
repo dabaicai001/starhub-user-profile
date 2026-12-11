@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
-import { bootstrapText, collectBootstrap, collectMessage, mergeBootstrap, mergeProposals, parseProposals } from '../src/host/learning.ts'
+import { bootstrapText, collectBootstrap, collectMessage, mergeBootstrap, mergeHistoryTraits, mergeProposals, parseProposals } from '../src/host/learning.ts'
 import { materiallyChanged, mergeSummary, observationLines, overlapsFact, parseSummary, pickConnection, serverNotes } from '../src/host/ssh.ts'
 import { decodeProfile, EMPTY_DOCUMENT, manualChange, renderProfile, saveTrait } from '../src/profile.ts'
 import type { Profile } from '../src/profile.ts'
@@ -73,6 +73,49 @@ test('initialization only fills an empty profile and keeps bounded, deduplicated
     dimension: 'workflow' as const, text: `固定惯例 ${index}`, kind: 'observed' as const, evidence: 0,
   })))
   assert.equal(tooMany.traits.length, 6)
+})
+
+test('candidates cannot block confirmed preferences or manual entries', () => {
+  let subject = profile()
+  // 40 confirmed entries, then enough observations to fill every remaining slot.
+  for (let index = 0; index < 40; index += 1) {
+    subject = mergeHistoryTraits(subject, parseProposals(JSON.stringify({ traits: [
+      { dimension: 'workflow', text: `已确认的惯例 ${index}`, kind: 'observed', evidence: 0 },
+    ] })))
+  }
+  for (let index = 0; index < 40; index += 1) {
+    subject = mergeProposals(subject, [{
+      dimension: 'communication', text: `观察到的习惯 ${index}`, kind: 'observed', evidence: 0,
+    }], [signal('先给个例子', `session-${index}`)])
+  }
+  assert.equal(subject.traits.length, 60, 'the store is at its total bound')
+  assert.equal(subject.traits.filter(trait => trait.status === 'active').length, 40)
+  assert.ok(subject.traits.filter(trait => trait.status === 'candidate').length <= 20, 'the candidate pool stays bounded')
+
+  const explicit = mergeProposals(subject, [{
+    dimension: 'communication', text: '以后都用中文回答', kind: 'explicit', evidence: 0,
+  }], [signal('以后都用中文回答', 'explicit-session')])
+  assert.equal(explicit.traits.length, 60, 'a confirmed entry takes a candidate slot instead of being rejected')
+  assert.equal(explicit.traits.filter(trait => trait.status === 'active').length, 41)
+  assert.match(renderProfile(explicit), /以后都用中文回答/u)
+
+  const manual = saveTrait(subject, { dimension: 'workflow', text: '统一用 pnpm' })
+  assert.ok(manual, 'a manual entry still fits when only candidates could be dropped')
+  assert.equal(manual.traits.filter(trait => trait.status === 'active').length, 41)
+
+  const history = mergeHistoryTraits(subject, parseProposals(JSON.stringify({ traits: [
+    { dimension: 'workflow', text: '维护 Go 订单服务', kind: 'observed', evidence: 0 },
+  ] })))
+  assert.equal(history.traits.filter(trait => trait.status === 'active').length, 41, 'history initialization also makes room')
+})
+
+test('common durable phrasings are collected, one-off requests are not', () => {
+  for (const text of ['用中文回答', '回答简短一点', '结论先行', '统一用 pnpm', '别再解释这段代码', '称呼我用老王']) {
+    assert.ok(observe(text), text)
+  }
+  for (const text of ['帮我看看这个报错', '继续修这个 bug', '这次简单讲']) {
+    assert.equal(observe(text), undefined, text)
+  }
 })
 
 test('updates a specific explicit trait and preserves a locked manual edit', () => {

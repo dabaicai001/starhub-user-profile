@@ -7,6 +7,13 @@ import { normalizeTrait } from './text.ts'
 export const NAMESPACE = 'starhub-user-profile'
 export const DIMENSIONS = ['communication', 'learning', 'collaboration', 'workflow', 'decision'] as const
 export const MAX_TRAITS = 60
+/**
+ * Unconfirmed candidates never enter the prompt, so they get their own small
+ * budget. Letting them fill the 60 slots made long-used profiles reject every
+ * new entry - including explicitly stated preferences - while the injected
+ * profile still looked empty.
+ */
+export const MAX_CANDIDATES = 20
 export const MAX_TRAIT_LENGTH = 180
 const MAX_CONTEXT_LENGTH = 1_600
 
@@ -110,15 +117,31 @@ export function manualChange(
   return { ...profile, ...patch, editGeneration: profile.editGeneration + 1 }
 }
 
+/**
+ * Make room for one more trait. Candidates are unconfirmed and never injected,
+ * so they are evicted oldest-first instead of blocking a confirmed entry. When
+ * every stored trait is active or locked nothing is dropped.
+ * @param traits - entries that stay next to the new one.
+ * @returns a list short enough for one more entry, or `undefined` when full.
+ */
+export function roomForTraits(traits: readonly Trait[]): Trait[] | undefined {
+  if (traits.length < MAX_TRAITS) return [...traits]
+  const victim = traits.filter(trait => trait.status === 'candidate' && !trait.locked)
+    .sort((left, right) => left.updatedAt - right.updatedAt)[0]
+  if (victim === undefined) return undefined
+  return traits.filter(trait => trait.id !== victim.id)
+}
+
 /** Save a user-authored trait or confirm a candidate while preserving its target identity. */
 export function saveTrait(profile: Profile, draft: Pick<Trait, 'dimension' | 'text'>, editing?: Trait): Profile | undefined {
   const formatted = traitText.safeParse(draft.text)
   if (!formatted.success || !normalizeTrait(formatted.data)) return undefined
   const id = editing?.target ?? editing?.id ?? crypto.randomUUID()
   const remaining = profile.traits.filter(trait => trait.id !== id && trait.id !== editing?.id && trait.target !== id)
-  if (remaining.length >= MAX_TRAITS || remaining.some(trait =>
-    trait.dimension === draft.dimension && normalizeTrait(trait.text) === normalizeTrait(formatted.data))) return undefined
-  return manualChange(profile, { traits: [...remaining, {
+  const room = remaining.some(trait =>
+    trait.dimension === draft.dimension && normalizeTrait(trait.text) === normalizeTrait(formatted.data)) ? undefined : roomForTraits(remaining)
+  if (!room) return undefined
+  return manualChange(profile, { traits: [...room, {
     id, dimension: draft.dimension, text: formatted.data, source: 'manual',
     status: 'active', locked: true, updatedAt: Date.now(),
   }] })

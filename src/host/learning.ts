@@ -1,12 +1,12 @@
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import type { UserMessage } from '@deepseek-ai/dsh-session'
-import { DIMENSIONS, MAX_TRAITS, normalizeTrait, traitText } from '../profile.ts'
+import { DIMENSIONS, MAX_CANDIDATES, MAX_TRAITS, normalizeTrait, roomForTraits, traitText } from '../profile.ts'
 import type { Profile, Trait } from '../profile.ts'
 
-const explicitCue = /以后|今后|从现在起|从今天起|请记住|我的偏好|我(?:更喜欢|偏好|习惯|通常|平时|一直)|默认|每次|一直用|\b(?:going forward|from now on|remember that|always|by default|i prefer|i like|i usually)\b/i
+const explicitCue = /以后|今后|从现在起|从今天起|请记住|记住|我的偏好|我的习惯|我(?:更喜欢|偏好|习惯|通常|平时|一直|总是|一般)|默认|每次|一直用|统一|一律|都(?:用|按|走)|别用|不要用|不要再(?:用|加|写|提)|不用再|用中文|用英文|中文回答|英文回答|说中文|称呼|叫我|\b(?:going forward|from now on|remember that|always|by default|i prefer|i like|i usually|never use|don't use|call me)\b/i
 const temporaryCue = /这次|这回|这一轮|仅此一次|\b(?:this time|just this once|for this reply|for now)\b/i
-const behaviorCue = /先(?:给|看|说|列|讲|检查|讨论)|简短|详细|简洁|说重点|给个例子|给.*?示例|回滚|跑.*?测试|运行.*?验证|先说.*?原因|\b(?:concisely|briefly|examples? first|show .*examples?|test before|prefer|start with|lead with|explain .*why)\b/i
+const behaviorCue = /先(?:给|看|说|列|讲|检查|讨论)|结论(?:先行|放前)|先给结论|直接给结论|简短|详细|简洁|说重点|给个例子|给.*?示例|回滚|跑.*?测试|运行.*?验证|先说.*?原因|不用解释|不要解释|别(?:再)?解释|少废话|别废话|分点|列点|用表格|加注释|不要客套|别客套|\b(?:concisely|briefly|examples? first|show .*examples?|test before|prefer|start with|lead with|explain .*why)\b/i
 const secret = /-----BEGIN [A-Z ]+PRIVATE KEY-----|\b(?:sk-[\w-]{12,}|gh[pousr]_[\w]{12,}|github_pat_[\w_]{12,}|AKIA[A-Z0-9]{16})\b|\bauthorization\s*:\s*bearer\b|(?:api[ _-]?key|pass(?:word|phrase)|access[ _-]?token|token|密钥|密码)\s*[:=：]|\b\w+:\/\/[^\s/@]+:[^\s/@]+@/i
 
 export function hasSecret(text: string): boolean { return secret.test(text) }
@@ -151,9 +151,20 @@ export function mergeProposals(profile: Profile, updates: readonly Proposal[], s
     }
     const remaining = traits.filter(trait => trait.id !== replacement.id && trait.id !== candidate?.id &&
       !(change && active && trait.target === active.id))
-    if (remaining.length < MAX_TRAITS) traits = [...remaining, replacement]
+    const room = roomForTraits(change ? remaining : evictCandidates(remaining))
+    if (room) traits = [...room, replacement]
   }
   return traits === profile.traits ? profile : { ...profile, traits }
+}
+
+/** Bound the unconfirmed pool so it cannot crowd out entries that are injected. */
+function evictCandidates(traits: readonly Trait[]): Trait[] {
+  const candidates = traits.filter(trait => trait.status === 'candidate' && !trait.locked)
+    .sort((left, right) => left.updatedAt - right.updatedAt)
+  const excess = candidates.length - (MAX_CANDIDATES - 1)
+  if (excess <= 0) return [...traits]
+  const dropped = new Set(candidates.slice(0, excess).map(trait => trait.id))
+  return traits.filter(trait => !dropped.has(trait.id))
 }
 
 /**
@@ -190,11 +201,13 @@ export function mergeBootstrap(profile: Profile, updates: readonly Proposal[]): 
 export function mergeHistoryTraits(profile: Profile, updates: readonly Proposal[]): Profile {
   let traits = profile.traits
   for (const update of updates) {
-    if (update.evidence !== 0 || traits.length >= MAX_TRAITS) continue
+    if (update.evidence !== 0) continue
     const normalized = normalizeTrait(update.text)
     if (!normalized || secret.test(update.text)) continue
     if (traits.some(trait => normalizeTrait(trait.text) === normalized)) continue
-    traits = [...traits, {
+    const room = roomForTraits(traits)
+    if (!room) continue
+    traits = [...room, {
       id: crypto.randomUUID(),
       dimension: update.dimension,
       text: update.text,
