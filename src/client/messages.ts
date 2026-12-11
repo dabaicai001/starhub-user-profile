@@ -22,6 +22,8 @@ const zh = {
   historySummarizing: (done: number, total: number) => `正在总结用户特征 ${done}/${total}`,
   historyLearned: (learned: number) => `已新增 ${learned} 条特质`,
   historyDone: (sessions: number, learned: number) => `已分析 ${sessions} 个会话，新增 ${learned} 条特质。`,
+  historyPartial: (sessions: number, learned: number, failed: number) =>
+    `已分析 ${sessions} 个会话，新增 ${learned} 条特质；有 ${failed} 批因超时或模型报错被跳过。`,
   historyNoSessions: '没有找到包含可总结内容的历史会话。',
   historyCancelled: '已取消，已生成的特质保留。',
   historyFailed: '历史总结失败，请稍后重试。',
@@ -67,6 +69,8 @@ const en: typeof zh = {
   historySummarizing: (done: number, total: number) => `Summarizing your characteristics ${done}/${total}`,
   historyLearned: (learned: number) => `${learned} traits added`,
   historyDone: (sessions: number, learned: number) => `Analyzed ${sessions} conversations and added ${learned} traits.`,
+  historyPartial: (sessions: number, learned: number, failed: number) =>
+    `Analyzed ${sessions} conversations and added ${learned} traits; ${failed} batch(es) were skipped after a timeout or model error.`,
   historyNoSessions: 'No past conversation had content worth summarizing.',
   historyCancelled: 'Cancelled. Traits already generated are kept.',
   historyFailed: 'Summarizing past conversations failed. Try again later.',

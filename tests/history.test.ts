@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { groupExcerpts, HISTORY_ROUTE, installHistory } from '../src/host/history.ts'
+import { groupExcerpts, HISTORY_ROUTE, installHistory, sessionExcerpt } from '../src/host/history.ts'
 import type { HistoryStatus } from '../src/host/history.ts'
 import { historyText, mergeHistoryTraits, parseProposals } from '../src/host/learning.ts'
 import { decodeProfile, EMPTY_DOCUMENT, NAMESPACE } from '../src/profile.ts'
@@ -58,6 +58,30 @@ test('excerpt batching keeps every excerpt and respects size limits', () => {
   assert.deepEqual(groupExcerpts([]), [])
 })
 
+test('an oversized excerpt is cut into batches instead of overflowing the model', () => {
+  const huge = '长'.repeat(20_000)
+  const batches = groupExcerpts([huge])
+  assert.ok(batches.length > 1)
+  assert.ok(batches.every(batch => batch.text.length <= 6_000))
+  assert.equal(batches.reduce((sum, batch) => sum + batch.count, 0), 1, 'the split session still counts once')
+  assert.equal(batches.map(batch => batch.text).join('').length, huge.length, 'no excerpt text is dropped')
+})
+
+test('one long past session is bounded before it reaches a batch', () => {
+  const line = '我在维护一个 Go 写的订单服务，日常用 MySQL 和 Redis。'
+  const text = Array.from({ length: 20 }, () => line).join('\n')
+  const events = Array.from({ length: 120 }, () => ({
+    type: 'user/message',
+    data: createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }),
+  }))
+  const excerpt = sessionExcerpt(events)
+  assert.ok(excerpt.length <= 4_010, `bounded excerpt, got ${excerpt.length}`)
+  assert.ok(excerpt.startsWith(line.slice(0, 10)) && excerpt.endsWith(line.slice(-10)), 'keeps both the opening and the latest turns')
+  const batches = groupExcerpts([excerpt])
+  assert.equal(batches.length, 1)
+  assert.ok(batches.every(batch => batch.text.length <= 6_000))
+})
+
 interface FakeHost {
   document: () => string
   start: () => Promise<{ code: number }>
@@ -70,6 +94,7 @@ function host(options: {
   document: string
   sessions: { id: string; messages: string[] }[]
   reply?: string
+  replies?: string[]
   model?: boolean
 }): FakeHost {
   const state = { document: options.document, revision: 3 }
@@ -118,8 +143,9 @@ function host(options: {
       prepareCall: async () => ({
         config: {},
         stream: async function* (request: { system: string }) {
+          const index = calls.length
           calls.push(request.system)
-          const reply = options.reply ?? JSON.stringify({ traits: [
+          const reply = options.replies?.[index] ?? options.reply ?? JSON.stringify({ traits: [
             { dimension: 'workflow', text: '维护 Go 订单服务', kind: 'observed', evidence: 0 },
             { dimension: 'communication', text: '先给结论再给证据', kind: 'observed', evidence: 0 },
           ] })
@@ -201,6 +227,36 @@ test('the route summarizes saved sessions and reports progress', async () => {
   assert.equal(again.code, 202)
   const repeated = await until(fake)
   assert.equal(repeated.learned, 0, 'already covered traits are not added twice')
+})
+
+test('a failed batch is skipped while the other batches still add traits', async () => {
+  const sessions = Array.from({ length: 6 }, (_, index) => ({
+    id: `s${index}`,
+    messages: [`第 ${index} 个会话在讨论订单服务的慢查询与索引设计，涉及 MySQL、Redis 和 Linux 部署。`],
+  }))
+  const valid = JSON.stringify({ traits: [
+    { dimension: 'workflow', text: '关注订单服务的慢查询与索引', kind: 'observed', evidence: 0 },
+  ] })
+  const fake = host({ document: JSON.stringify(profile()), sessions, replies: ['', valid] })
+  await fake.start()
+  const status = await until(fake)
+  assert.equal(status.state, 'done')
+  assert.equal(status.note, 'partial')
+  assert.equal(status.failed, 1)
+  assert.equal(status.learned, 1, 'the successful batch still writes its trait')
+  assert.equal(decodeProfile(fake.document())?.traits.length, 1)
+})
+
+test('the job only fails when every batch fails', async () => {
+  const sessions = Array.from({ length: 6 }, (_, index) => ({
+    id: `s${index}`,
+    messages: [`第 ${index} 个会话在讨论订单服务的慢查询与索引设计，涉及 MySQL、Redis 和 Linux 部署。`],
+  }))
+  const fake = host({ document: JSON.stringify(profile()), sessions, replies: ['', ''] })
+  await fake.start()
+  const status = await until(fake)
+  assert.equal(status.state, 'failed')
+  assert.equal(status.error, 'llm-failed')
 })
 
 test('the route reports an empty corpus and a missing default model', async () => {

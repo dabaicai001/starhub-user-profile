@@ -66,6 +66,7 @@ function historyProgress(copy: Copy, job: HistoryStatus): string {
 
 function historyResult(copy: Copy, job: HistoryStatus): string {
   if (job.note === 'no-sessions') return copy.historyNoSessions
+  if (job.note === 'partial') return copy.historyPartial(job.sessions, job.learned, job.failed ?? 0)
   if (job.error === 'model-unavailable') return copy.historyModel
   if (job.error === 'llm-failed') return copy.historyModelFailed
   if (job.state === 'failed') return copy.historyFailed
