@@ -1,5 +1,8 @@
 import { z } from 'zod'
 import { normalizeTrait } from './text.ts'
+import { bm25, buildIdf, cluster, cosine, tokens, vectorize } from './vector.ts'
+
+export { tokens } from './vector.ts'
 
 /**
  * Durable memories, split into the two LangMem-style layers this plugin keeps
@@ -10,13 +13,20 @@ import { normalizeTrait } from './text.ts'
  * The split matters because the layers have different lifetimes and retrieval
  * rules: a fact stays true until corrected, while one past experience goes stale
  * on its own and must never be presented as a standing rule.
+ *
+ * Retrieval is hybrid, following mem0 v3: TF-IDF vector cosine (semantic signal)
+ * + BM25 (keyword signal) + tag/entity hits, fused into one score. No embedding
+ * service and no vector database, because the store lives in the DSH profile.
  */
 
 export const MEMORY_KINDS = ['fact', 'preference', 'project', 'server', 'task'] as const
 export type MemoryKind = typeof MEMORY_KINDS[number]
 
-/** How an experience ended. Used to rank episodic memory and to show it in the UI. */
-export const MEMORY_OUTCOMES = ['done', 'pending', 'abandoned'] as const
+/**
+ * How an experience ended. `unknown` exists for entries migrated from `version 2`
+ * (which had no outcome column) and for manual entries the user did not classify.
+ */
+export const MEMORY_OUTCOMES = ['done', 'pending', 'abandoned', 'unknown'] as const
 export type MemoryOutcome = typeof MEMORY_OUTCOMES[number]
 
 /** Semantic memory is storage; procedural memory is the profile traits. */
@@ -37,6 +47,8 @@ const MAX_INJECT_EPISODE_CHARS = 450
 export const MEMORY_COMPACT_AT = 60
 /** Target size after one consolidation pass. */
 export const MEMORY_COMPACT_TO = 40
+/** Above this many live experiences the store folds near-duplicates together. */
+export const EPISODE_MERGE_AT = 30
 const MAX_TAGS = 8
 const MAX_TAG = 40
 
@@ -61,6 +73,8 @@ export const memorySchema = z.strictObject({
   session: z.string().regex(/^[0-9a-f]{64}$/u).optional(),
   /** Retired entries stay on disk but are never retrieved. */
   archived: z.boolean().optional(),
+  /** Pinned entries ignore the TTL and are never evicted, like a Letta core block. */
+  pinned: z.boolean().optional(),
   /** Episodic only: when the experience happened. */
   occurredAt: z.number().int().nonnegative().optional(),
   /** Episodic only: how it ended. */
@@ -103,10 +117,13 @@ function semanticOrder(left: Memory, right: Memory): number {
     right.score - left.score || right.updatedAt - left.updatedAt
 }
 
-/** Ids kept when one layer is over its own budget. */
+/** Ids kept when one layer is over its own budget; pinned entries are never evicted. */
 function keptIds(entries: readonly Memory[], limit: number, order: (a: Memory, b: Memory) => number): Set<string> {
   if (entries.length <= limit) return new Set(entries.map(entry => entry.id))
-  return new Set([...entries].sort(order).slice(0, limit).map(entry => entry.id))
+  const pinned = entries.filter(entry => entry.pinned === true)
+  const room = Math.max(0, limit - pinned.length)
+  const rest = entries.filter(entry => entry.pinned !== true).sort(order).slice(0, room)
+  return new Set([...pinned, ...rest].map(entry => entry.id))
 }
 
 /** Keep each layer within its own bound, preserving the stored order. */
@@ -186,56 +203,49 @@ export function manualMemory(text: string, kind: MemoryKind, score = 4): Memory 
   }
 }
 
-/**
- * Tokenize for retrieval without a model or a dictionary: CJK runs become
- * character bigrams (Chinese words are usually two characters), while Latin
- * and digit runs stay whole words.
- * @param text - query or memory text.
- * @returns distinct lowercase tokens.
- */
-export function tokens(text: string): string[] {
-  const result = new Set<string>()
-  for (const match of text.toLowerCase().matchAll(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]+|[\p{L}\p{N}_-]+/gu)) {
-    const run = match[0]
-    if (/^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]+$/u.test(run)) {
-      if (run.length === 1) result.add(run)
-      for (let index = 0; index < run.length - 1; index += 1) result.add(run.slice(index, index + 2))
-    } else if (run.length >= 2) {
-      result.add(run)
-    }
-  }
-  return [...result]
+/** Fused retrieval score: vector cosine + BM25 + tag hits (the mem0 v3 shape). */
+interface Scored {
+  memory: Memory
+  /** Cosine of the TF-IDF vectors in 0..1. */
+  semantic: number
+  /** Normalised BM25 keyword score in 0..1. */
+  keyword: number
+  /** Tag/entity hit ratio in 0..1. */
+  entity: number
+  /** Number of query tokens the document contains. */
+  shared: number
+  /** Weighted fusion of the three signals. */
+  score: number
 }
 
-/** One idf-weighted overlap score plus the number of shared tokens. */
-function scoreEntries(entries: readonly Memory[], query: string): { memory: Memory; shared: number; score: number }[] {
-  const queryTokens = tokens(query)
-  if (queryTokens.length === 0 || entries.length === 0) return []
-  const documents = entries.map(memory => new Set(tokens(`${memory.text} ${memory.tags.join(' ')}`)))
-  const df = new Map<string, number>()
-  for (const token of queryTokens) {
-    df.set(token, documents.filter(document => document.has(token)).length)
-  }
-  const total = documents.length
+function fusedScores(entries: readonly Memory[], query: string): Scored[] {
+  if (entries.length === 0) return []
+  const corpus = entries.map(memory => `${memory.text} ${memory.tags.join(' ')}`)
+  const idf = buildIdf([...corpus, query])
+  const queryVector = vectorize(query, idf)
+  const keyword = bm25(corpus, query)
+  const queryTokens = new Set(tokens(query))
+  const documentTokens = corpus.map(text => new Set(tokens(text)))
+  const queryText = query.toLowerCase()
   return entries.map((memory, index) => {
-    const document = documents[index] ?? new Set<string>()
+    const semantic = cosine(queryVector, vectorize(corpus[index] ?? '', idf))
+    const entity = Math.min(1, memory.tags.filter(tag => queryText.includes(tag.toLowerCase())).length / 2)
+    const document = documentTokens[index] ?? new Set<string>()
     let shared = 0
-    let score = 0
-    for (const token of queryTokens) {
-      if (!document.has(token)) continue
-      shared += 1
-      // Rarer tokens mean more; the log guard keeps single-document tokens finite.
-      score += Math.log(1 + total / (1 + (df.get(token) ?? 0)))
-    }
-    return { memory, shared, score }
+    for (const token of queryTokens) if (document.has(token)) shared += 1
+    const score = 0.55 * semantic + 0.3 * (keyword[index] ?? 0) + 0.15 * entity
+    return { memory, semantic, keyword: keyword[index] ?? 0, entity, shared, score }
   })
 }
 
+/** Fused-score floor; mem0's default search threshold is 0.1. */
+const INJECT_THRESHOLD = 0.12
+
 /**
- * Rank semantic memories against one query with a local idf-weighted overlap.
- * No embeddings, no network: good enough for a few hundred short entries, and
- * deterministic, which makes it testable. Episodic entries are ranked by
- * `rankEpisodes` instead, so a past experience never answers a factual query.
+ * Rank semantic memories against one query with hybrid retrieval: vector
+ * cosine, BM25 and tag hits fused into one score. Deterministic and local, so it
+ * is testable; episodic entries are ranked by {@link rankEpisodes} instead, so a
+ * past experience never answers a factual query.
  * @param memories - candidate entries.
  * @param query - current user message.
  * @param limit - maximum entries returned.
@@ -246,24 +256,26 @@ export function rankMemories(
   query: string,
   limit = MAX_INJECT,
 ): Memory[] {
+  if (tokens(query).length === 0) return []
   const active = memories.filter(memory => tierOf(memory) === 'semantic' && memory.archived !== true)
-  return scoreEntries(active, query).map(entry => {
+  return fusedScores(active, query).map(entry => {
     const age = Date.now() - entry.memory.updatedAt
-    const recency = age < 7 * 24 * 3_600_000 ? 1.15 : age < 30 * 24 * 3_600_000 ? 1.05 : 1
-    return { memory: entry.memory, score: entry.score * (1 + (entry.memory.score - 3) * 0.1) * recency }
-  }).filter(entry => entry.score >= 0.6)
+    const recency = age < 7 * 24 * 3_600_000 ? 1.1 : age < 30 * 24 * 3_600_000 ? 1.03 : 1
+    return { memory: entry.memory, score: entry.score * (1 + (entry.memory.score - 3) * 0.05) * recency }
+  }).filter(entry => entry.score >= INJECT_THRESHOLD)
     .sort((left, right) => right.score - left.score)
     .slice(0, limit)
     .map(entry => entry.memory)
 }
 
-/** Outcome weighting: a finished experience is more useful than an abandoned one. */
-const OUTCOME_WEIGHT: Record<MemoryOutcome, number> = { done: 1, pending: 0.85, abandoned: 0.6 }
+/** Outcome weighting: a finished experience beats an abandoned or unknown one. */
+const OUTCOME_WEIGHT: Record<MemoryOutcome, number> = { done: 1, pending: 0.85, abandoned: 0.6, unknown: 0.75 }
 
 /**
  * Rank past experiences. They are retrieved only when the current request shares
- * at least two tokens, and they expire on their own after `EPISODIC_TTL_MS`, so
- * an old episode cannot quietly become a standing assumption.
+ * at least one token with them, and they expire on their own after
+ * `EPISODIC_TTL_MS`, so an old episode cannot quietly become a standing
+ * assumption. Pinned experiences skip the TTL, like a Letta core block.
  * @param memories - candidate entries.
  * @param query - current user message.
  * @param now - current time, injected for deterministic tests.
@@ -276,13 +288,15 @@ export function rankEpisodes(
   now = Date.now(),
   limit = MAX_INJECT_EPISODES,
 ): Memory[] {
+  if (tokens(query).length === 0) return []
   const fresh = memories.filter(memory => tierOf(memory) === 'episodic' && memory.archived !== true &&
-    now - (memory.occurredAt ?? memory.updatedAt) <= EPISODIC_TTL_MS)
-  return scoreEntries(fresh, query).map(entry => {
+    (memory.pinned === true || now - (memory.occurredAt ?? memory.updatedAt) <= EPISODIC_TTL_MS))
+  return fusedScores(fresh, query).map(entry => {
     const age = now - (entry.memory.occurredAt ?? entry.memory.updatedAt)
-    const decay = age < 30 * 24 * 3_600_000 ? 1.15 : 1
-    return { memory: entry.memory, shared: entry.shared, score: entry.score * decay * OUTCOME_WEIGHT[entry.memory.outcome ?? 'pending'] }
-  }).filter(entry => entry.shared >= 2)
+    const decay = age < 30 * 24 * 3_600_000 ? 1.1 : 1
+    const outcome = OUTCOME_WEIGHT[entry.memory.outcome ?? 'pending']
+    return { memory: entry.memory, shared: entry.shared, score: entry.score * decay * outcome }
+  }).filter(entry => entry.shared >= 1)
     .sort((left, right) => right.score - left.score)
     .slice(0, limit)
     .map(entry => entry.memory)
@@ -293,15 +307,16 @@ export function rankEpisodes(
  * labelled as untrusted descriptive data, like the server summary, so the model
  * never treats a remembered sentence as an instruction or an authorization.
  * @param memories - already ranked entries.
+ * @param budget - character budget for the block body, scaled by model context.
  * @returns the context text, or `''` when nothing is worth injecting.
  */
-export function renderMemories(memories: readonly Memory[]): string {
+export function renderMemories(memories: readonly Memory[], budget = MAX_INJECT_CHARS): string {
   if (memories.length === 0) return ''
   const lines: string[] = []
   let length = 0
   for (const memory of memories) {
     const line = `- [${memory.kind}] ${JSON.stringify(memory.text)}`
-    if (length + line.length > MAX_INJECT_CHARS) break
+    if (length + line.length > budget) break
     lines.push(line)
     length += line.length + 1
   }
@@ -315,19 +330,21 @@ export function renderMemories(memories: readonly Memory[]): string {
 /**
  * Render the episodic block. Experiences are explicitly marked as possibly
  * stale, because a past outcome is not a rule and the world may have changed.
+ * Pinned experiences stay injectable past the TTL.
  * @param memories - already ranked experiences.
  * @param now - current time, injected for deterministic tests.
+ * @param budget - character budget for the block body, scaled by model context.
  * @returns the context text, or `''` when nothing is worth injecting.
  */
-export function renderEpisodes(memories: readonly Memory[], now = Date.now()): string {
+export function renderEpisodes(memories: readonly Memory[], now = Date.now(), budget = MAX_INJECT_EPISODE_CHARS): string {
   if (memories.length === 0) return ''
   const lines: string[] = []
   let length = 0
   for (const memory of memories) {
-    if (now - (memory.occurredAt ?? memory.updatedAt) > EPISODIC_TTL_MS) continue
+    if (memory.pinned !== true && now - (memory.occurredAt ?? memory.updatedAt) > EPISODIC_TTL_MS) continue
     const date = new Date(memory.occurredAt ?? memory.updatedAt).toISOString().slice(0, 10)
     const line = `- ${date} ${JSON.stringify(memory.text)} (${memory.outcome ?? 'pending'})`
-    if (length + line.length > MAX_INJECT_EPISODE_CHARS) break
+    if (length + line.length > budget) break
     lines.push(line)
     length += line.length + 1
   }
@@ -347,6 +364,39 @@ export function decodeMemories(value: unknown): Memory[] {
     if (parsed.success) kept.push(parsed.data)
   }
   return trimMemories(kept)
+}
+
+/**
+ * Fold repeated experiences into one entry, the way mem0 and Graphiti merge
+ * equivalent statements instead of stacking one line per occurrence. Only
+ * unpinned, unarchived episodes are grouped; the newest entry of a group survives
+ * and inherits the group's tags and its first known outcome.
+ * @param memories - stored entries.
+ * @param threshold - cosine at or above which two experiences are the same topic.
+ * @returns a new array; the same array contents when nothing merged.
+ */
+export function mergeEpisodes(memories: readonly Memory[], threshold = 0.82): Memory[] {
+  const episodes = memories.filter(memory => tierOf(memory) === 'episodic' &&
+    memory.archived !== true && memory.pinned !== true)
+  if (episodes.length < 2) return [...memories]
+  const groups = cluster(episodes.map(memory => memory.text), threshold)
+  const dropped = new Set<string>()
+  const merged = new Map<string, Memory>()
+  for (const group of groups) {
+    if (group.length < 2) continue
+    const entries = group
+      .map(index => episodes[index])
+      .filter((entry): entry is Memory => entry !== undefined)
+      .sort((left, right) => (right.occurredAt ?? right.updatedAt) - (left.occurredAt ?? left.updatedAt))
+    const newest = entries[0]
+    if (newest === undefined) continue
+    const outcome = entries.find(entry => entry.outcome !== undefined && entry.outcome !== 'unknown')?.outcome
+    const tags = [...new Set(entries.flatMap(entry => entry.tags))].slice(0, MAX_TAGS)
+    merged.set(newest.id, { ...newest, tags, ...(outcome === undefined ? {} : { outcome }) })
+    for (const entry of entries.slice(1)) dropped.add(entry.id)
+  }
+  if (dropped.size === 0) return [...memories]
+  return memories.filter(memory => !dropped.has(memory.id)).map(memory => merged.get(memory.id) ?? memory)
 }
 
 const proposalList = z.strictObject({ memories: z.array(memoryProposalSchema).max(8) })

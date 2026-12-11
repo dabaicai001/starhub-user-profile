@@ -120,6 +120,15 @@ export function parseProposals(output: string): Proposal[] {
 }
 
 /** Apply additive, bounded updates. An inferred change needs two distinct sessions. */
+/**
+ * Apply additive, bounded updates.
+ *
+ * Promotion follows Letta rather than a strict cross-session rule: an explicit
+ * statement from the model takes effect immediately, and an observed candidate
+ * is confirmed when the same observation appears again - in another session, or
+ * twice in one conversation (`hits`). Matching stays exact on purpose: merging
+ * merely similar texts would quietly turn two different preferences into one.
+ */
 export function mergeProposals(profile: Profile, updates: readonly Proposal[], signals: readonly Signal[]): Profile {
   let traits = profile.traits
   for (const update of updates) {
@@ -135,9 +144,22 @@ export function mergeProposals(profile: Profile, updates: readonly Proposal[], s
     const active = traits.find(trait => trait.id === target && trait.status === 'active')
     if (same?.status === 'active' || active?.locked || candidate?.locked) continue
 
-    const explicit = update.kind === 'explicit' && evidence.explicit
-    const corroborated = candidate?.evidenceSession !== undefined && candidate.evidenceSession !== evidence.session
-    if (!explicit && !corroborated && candidate !== undefined) continue
+    // The model decides what is explicit; the cue regex only decides whether the
+    // turn is worth a learning call at all.
+    const explicit = update.kind === 'explicit'
+    // A rephrasing confirms a candidate across sessions; within one session only
+    // the exact same observation counts twice, so two different things said in
+    // the same conversation are not merged into one another.
+    const exact = candidate !== undefined && normalizeTrait(candidate.text) === normalized
+    const hits = candidate === undefined ? 1 : (candidate.hits ?? 1) +
+      (candidate.evidenceSession === evidence.session && exact ? 1 : 0)
+    const corroborated = candidate !== undefined &&
+      (candidate.evidenceSession !== evidence.session || (exact && hits >= 2))
+    if (!explicit && !corroborated && candidate !== undefined) {
+      // Keep the evidence count so a second observation can promote it later.
+      traits = traits.map(trait => trait.id === candidate.id ? { ...trait, hits, updatedAt: Date.now() } : trait)
+      continue
+    }
     const change = explicit || corroborated
     const replacement: Trait = {
       id: (change ? active?.id : undefined) ?? candidate?.id ?? crypto.randomUUID(),
@@ -147,7 +169,7 @@ export function mergeProposals(profile: Profile, updates: readonly Proposal[], s
       status: change ? 'active' : 'candidate',
       locked: false,
       updatedAt: Date.now(),
-      ...(!change ? { evidenceSession: evidence.session, ...(active ? { target: active.id } : {}) } : {}),
+      ...(!change ? { evidenceSession: evidence.session, hits, ...(active ? { target: active.id } : {}) } : {}),
     }
     const remaining = traits.filter(trait => trait.id !== replacement.id && trait.id !== candidate?.id &&
       !(change && active && trait.target === active.id))

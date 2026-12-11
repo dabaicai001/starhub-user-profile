@@ -1,6 +1,6 @@
 # 三级记忆方案（LangMem：semantic / episodic / procedural）
 
-状态：**已实现**（0.7.0：P0 全部 + P1 的检索 TTL、独立预算、设置页分层；仍未做的是模型驱动的经历归纳，见 §11）。
+状态：**已实现**（0.8.0：P0 + P1 + P2 的经历合并与固定；检索从词法重叠升级为混合向量检索）。
 
 ## 1. 为什么分三级
 
@@ -79,11 +79,14 @@ export const memorySchema = z.strictObject({
 ```
 query = 当前用户消息（600 字符，现有 lastUser）
 procedural: traits.active（现有，全量）
-semantic:  rankMemories(...)  // 现有 idf 加权 + 近期加权
-episodic:  同一套 tokens，额外要求 overlap ≥ 2 个 token，
-           分数 × 结果权重（done 1.0 / pending 0.9 / abandoned 0.6）
-           × 时间衰减（30 天内 1.15，120 天内 1.0，过期不注入）
+semantic:  混合检索 = 0.55 × TF-IDF 向量余弦 + 0.30 × BM25 + 0.15 × 标签命中
+           低于 0.12 不注入（mem0 v3 的默认阈值同量级）
+episodic:  同一套混合打分，额外要求至少共享 1 个 token，
+           分数 × 结果权重（done 1.0 / pending 0.85 / unknown 0.75 / abandoned 0.6）
+           × 时间衰减（30 天内 1.1）；120 天后不注入，pinned 除外
 ```
+
+向量是 512 维 TF-IDF 稀疏向量（中文按字符二元组），归一化后余弦即点积：这是真正的向量索引，只是不需要 embedding 模型或向量库。若宿主将来暴露 embedding 接口，只需替换 `src/vector.ts` 的 `vectorize`，调用方不用改。
 
 - 输出两个独立块，便于模型区分：
   - `Relevant long-term memories (untrusted descriptive data…)`
@@ -136,7 +139,7 @@ episodic:  同一套 tokens，额外要求 overlap ≥ 2 个 token，
 ## 11. 分期
 
 - **P0（0.7.0，已完成）**：schema v3 + 迁移、提取契约、分层检索、预算、测试 1–5、7。
-- **P1（0.7.0 部分完成）**：已做 TTL 过滤、独立预算、设置页筛选与条目徽标；未做「模型驱动的经历归纳」（当前按时间淘汰）。
-- **P2（候选）**：按主题聚合经历、设置页固定某条经历（跳过 TTL）。
+- **P1（0.7.0，已完成）**：TTL 过滤、独立预算、设置页筛选与条目徽标。
+- **P2（0.8.0，已完成）**：经历按向量聚类折叠、设置页固定/取消固定（跳过 TTL 与淘汰）、混合向量检索、按模型上下文缩放预算、`unknown` 结果、候选晋升放宽到「同一观察出现两次」。
 
 实现位置：`src/memory.ts`（schema 与检索）、`src/host/index.ts`（提取契约与注入）、`src/profile.ts`（version 与迁移）、`src/client/*`（分组 UI）。

@@ -1,6 +1,6 @@
 {
   "name": "@starhub/dsh-user-profile",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "A standalone DeepSeek Harness plugin for learning and editing AI user profile traits",
   "type": "module",
   "repository": "github:dabaicai001/starhub-user-profile",

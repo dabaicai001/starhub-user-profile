@@ -30,15 +30,24 @@ test('keeps authored preferences and drops shell and SQL quotes, code, secret-li
   assert.equal(observe('> 以后先跑测试'), undefined)
 })
 
-test('requires distinct sessions for observed traits and omits candidates from context', () => {
+test('a candidate is confirmed by a repeat in the same conversation, another session, or an explicit statement', () => {
   const observed = { dimension: 'learning', text: '解释时先给示例', kind: 'observed', evidence: 0 } as const
   const candidate = mergeProposals(profile(), [observed], [signal('先给个例子', 'old')])
   assert.equal(candidate.traits[0]?.status, 'candidate')
+  assert.equal(candidate.traits[0]?.hits, 1)
   assert.equal(renderProfile(candidate), '')
-  assert.equal(mergeProposals(candidate, [observed], [signal('先给个例子', 'old')]), candidate)
+
+  const repeated = mergeProposals(candidate, [observed], [signal('先给个例子', 'old')])
+  assert.equal(repeated.traits[0]?.status, 'active', 'the same observation twice in one conversation confirms it')
+
   const learned = mergeProposals(candidate, [observed], [signal('先给个例子', 'new')])
   assert.equal(learned.traits[0]?.id, candidate.traits[0]?.id)
   assert.match(renderProfile(learned), /learning:\n- "解释时先给示例"/)
+
+  const explicit = mergeProposals(profile(), [{
+    dimension: 'communication', text: '以后都用中文回答', kind: 'explicit', evidence: 0,
+  }], [signal('以后都用中文回答', 'explicit-session')])
+  assert.equal(explicit.traits[0]?.status, 'active', 'the model can promote an explicit statement directly')
 })
 
 test('first conversation initializes basic traits without preference cues', () => {

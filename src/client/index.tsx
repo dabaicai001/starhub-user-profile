@@ -391,10 +391,15 @@ function Settings({ form, language }: SettingsProps) {
                   </span>
                   {copy.memoryKind[memory.kind]} · {copy.sources[memory.source]} · {new Date(memory.occurredAt ?? memory.updatedAt).toLocaleString(language)}
                   {tierOf(memory) === 'episodic' ? ` · ${copy.memoryOutcome[memory.outcome ?? 'pending']}` : ''}
+                  {memory.pinned === true ? ` · ${copy.memoryPinned}` : ''}
                 </small>
               </div>
             </div>
             <div className={style.actions}>
+              <button type="button" className={style.subtle} disabled={disabled}
+                onClick={() => void write(manualChange(profile, {
+                  memories: memories.map(item => item.id === memory.id ? { ...item, pinned: !memory.pinned } : item),
+                }))}>{memory.pinned ? copy.memoryUnpin : copy.memoryPin}</button>
               <button type="button" className={`${style.subtle} ${style.danger}`} disabled={disabled}
                 onClick={() => void write(manualChange(profile, {
                   memories: memories.filter(item => item.id !== memory.id),

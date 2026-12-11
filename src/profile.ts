@@ -29,6 +29,8 @@ const traitSchema = z.strictObject({
   locked: z.boolean(),
   updatedAt: z.number().int().nonnegative(),
   evidenceSession: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+  /** How many times an unconfirmed candidate has been observed. */
+  hits: z.number().int().min(1).optional(),
   target: z.uuid().optional(),
 })
 
@@ -89,14 +91,16 @@ export const EMPTY_DOCUMENT = JSON.stringify({
 /**
  * Add the layer a version 2 entry did not carry: a task was an experience, and
  * everything else was a fact. `occurredAt` comes from the last update time, which
- * is the closest available approximation of when it happened.
+ * is the closest available approximation of when it happened; the outcome is
+ * `unknown` because version 2 never recorded one (showing "pending" instead would
+ * claim the work is still open).
  * @param memory - decoded version 2 entry.
  * @returns the same entry with an explicit tier.
  */
 function migrateMemory(memory: Memory): Memory {
   const tier = memory.tier ?? (memory.kind === 'task' ? 'episodic' : 'semantic')
   return tier === 'episodic'
-    ? { ...memory, tier, occurredAt: memory.occurredAt ?? memory.updatedAt }
+    ? { ...memory, tier, occurredAt: memory.occurredAt ?? memory.updatedAt, outcome: memory.outcome ?? 'unknown' }
     : { ...memory, tier }
 }
 
@@ -123,8 +127,13 @@ export function memoriesOf(profile: Profile | undefined): Memory[] {
   return decodeMemories(profile?.memories)
 }
 
-/** Assemble the exact snapshot shared by the host and the settings preview. */
-export function renderProfile(profile: Profile | undefined): string {
+/**
+ * Assemble the exact snapshot shared by the host and the settings preview.
+ * @param profile - stored profile.
+ * @param budget - character budget for the trait lines, scaled by model context.
+ * @returns the injected block, or `''` when nothing is active.
+ */
+export function renderProfile(profile: Profile | undefined, budget = MAX_CONTEXT_LENGTH): string {
   if (!profile?.enabled) return ''
   const active = profile.traits.filter(trait => trait.status === 'active').sort((a, b) =>
     Number(b.locked) - Number(a.locked) || b.updatedAt - a.updatedAt)
@@ -132,7 +141,7 @@ export function renderProfile(profile: Profile | undefined): string {
   let length = 0
   for (const trait of active) {
     const line = `- ${JSON.stringify(trait.text)}`
-    if (length + line.length > MAX_CONTEXT_LENGTH) continue
+    if (length + line.length > budget) continue
     groups[DIMENSIONS.indexOf(trait.dimension)]?.push(line)
     length += line.length + 1
   }

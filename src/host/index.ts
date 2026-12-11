@@ -17,8 +17,8 @@ import { complete } from './model.ts'
 import type { Route } from './model.ts'
 import { installSshSummary, SSH_SUMMARY_SERVICE } from './ssh.ts'
 import {
-  decodeMemories, MEMORY_COMPACT_AT, MEMORY_COMPACT_TO, parseMemories, rankEpisodes, rankMemories, renderEpisodes,
-  renderMemories, tierOf, trimMemories, upsertMemory,
+  decodeMemories, EPISODE_MERGE_AT, MEMORY_COMPACT_AT, MEMORY_COMPACT_TO, mergeEpisodes, parseMemories, rankEpisodes,
+  rankMemories, renderEpisodes, renderMemories, tierOf, trimMemories, upsertMemory,
 } from '../memory.ts'
 import type { Memory, MemoryProposal } from '../memory.ts'
 
@@ -45,10 +45,41 @@ interface Turn {
   summary: string
   generation: number | undefined
   signals: Signal[]
+  /** Injection budgets for this turn, scaled by the model's context window. */
+  budgets: Budgets
   /** Authored user text of this turn; the retrieval query and memory material. */
   userText?: string
   /** Latest assistant answer of this turn, used as memory material. */
   answer?: string
+}
+
+/** Character budgets for the three injected blocks. */
+interface Budgets {
+  profile: number
+  semantic: number
+  episodic: number
+}
+
+/**
+ * Base budgets are what a 128k-token model gets; wider windows scale up to the
+ * caps, so a small model is never crowded out and a huge one is not left with a
+ * needlessly thin memory block (the Letta core-block / mem0 top-k shape).
+ */
+const BASE_BUDGETS: Budgets = { profile: 1_600, semantic: 700, episodic: 450 }
+const MAX_BUDGETS: Budgets = { profile: 6_000, semantic: 2_400, episodic: 1_600 }
+
+/** Scale one block budget by the model window, clamped between base and cap. */
+function budgetFor(base: number, cap: number, contextWindow: number | undefined, ratio: number): number {
+  if (contextWindow === undefined || contextWindow <= 0) return base
+  return Math.min(cap, Math.max(base, Math.round(contextWindow * ratio)))
+}
+
+function budgetsFor(contextWindow: number | undefined): Budgets {
+  return {
+    profile: budgetFor(BASE_BUDGETS.profile, MAX_BUDGETS.profile, contextWindow, 0.006),
+    semantic: budgetFor(BASE_BUDGETS.semantic, MAX_BUDGETS.semantic, contextWindow, 0.003),
+    episodic: budgetFor(BASE_BUDGETS.episodic, MAX_BUDGETS.episodic, contextWindow, 0.002),
+  }
 }
 
 export const name = NAMESPACE
@@ -106,6 +137,26 @@ async function infer(ctx: Context, route: Route, profile: Profile, signals: read
 /** Own the session observer, serialized background learner and per-turn prompt snapshot. */
 export function apply(ctx: Context, config: ConfigValues): void {
   const turns = new WeakMap<Session, Turn>()
+  /** Context window per provider/model, resolved once and cached. */
+  const windows = new Map<string, number | undefined>()
+  /** Injection budgets per session, refreshed at turn start. */
+  const budgets = new WeakMap<Session, Budgets>()
+
+  /**
+   * Resolve and cache one route's context window without blocking the turn. The
+   * first turn of a model uses the base budgets; later turns use the real window.
+   */
+  function windowFor(route: Route): number | undefined {
+    const key = `${route.provider}/${route.model}`
+    if (windows.has(key)) return windows.get(key)
+    windows.set(key, undefined)
+    // Compositions without the resolver (and tests) keep the base budgets.
+    if (typeof ctx.llm.resolveModelInfo !== 'function') return undefined
+    void ctx.llm.resolveModelInfo(route.provider, route.model)
+      .then(info => { windows.set(key, info.context?.contextWindow) })
+      .catch(() => { windows.delete(key) })
+    return undefined
+  }
   const firstMessages = new WeakMap<Session, Signal>()
   const initializedSessions = new WeakSet<Session>()
   /** Latest authored user text per session: the retrieval query for memories. */
@@ -243,6 +294,12 @@ export function apply(ctx: Context, config: ConfigValues): void {
       }
       let memories = profile.memories ?? []
       for (const proposal of proposals) memories = upsertMemory(memories, proposal, next.session)
+      // Repeated experiences are folded together instead of stacking one line per
+      // occurrence (mem0 / Graphiti merge equivalent statements); pinned entries
+      // are never folded.
+      const liveEpisodes = memories.filter(memory =>
+        tierOf(memory) === 'episodic' && memory.archived !== true && memory.pinned !== true).length
+      if (liveEpisodes > EPISODE_MERGE_AT) memories = mergeEpisodes(memories)
       await ctx.settings.update(NAMESPACE, { document: JSON.stringify({ ...profile, memories }) }, descriptor.revision)
       learningStatus = { state: 'done', at: Date.now(), added: proposals.length }
       // Growth control: once the semantic store passes its budget, fold it back
@@ -328,7 +385,8 @@ export function apply(ctx: Context, config: ConfigValues): void {
       if (!profile?.enabled) return ''
       const query = lastUser.get(agent.session)
       if (query === undefined) return ''
-      return renderMemories(rankMemories(decodeMemories(profile.memories), query))
+      const turnBudgets = budgets.get(agent.session) ?? BASE_BUDGETS
+      return renderMemories(rankMemories(decodeMemories(profile.memories), query), turnBudgets.semantic)
     },
   }), 'user profile memory context')
 
@@ -342,7 +400,8 @@ export function apply(ctx: Context, config: ConfigValues): void {
       if (!profile?.enabled) return ''
       const query = lastUser.get(agent.session)
       if (query === undefined) return ''
-      return renderEpisodes(rankEpisodes(decodeMemories(profile.memories), query))
+      const turnBudgets = budgets.get(agent.session) ?? BASE_BUDGETS
+      return renderEpisodes(rankEpisodes(decodeMemories(profile.memories), query), Date.now(), turnBudgets.episodic)
     },
   }), 'user profile episodic context')
 
@@ -394,10 +453,14 @@ export function apply(ctx: Context, config: ConfigValues): void {
     if (session.header.origin === 'subagent') return
     if (event.type === 'turn/start') {
       const profile = read()
+      const model = ctx.agents.get(session.id)?.model.current()
+      const turnBudgets = model === undefined ? BASE_BUDGETS : budgetsFor(windowFor({ provider: model.provider, model: model.model }))
+      budgets.set(session, turnBudgets)
       turns.set(session, {
-        summary: renderProfile(profile),
+        summary: renderProfile(profile, turnBudgets.profile),
         generation: profile?.autoLearn ? profile.editGeneration : undefined,
         signals: [],
+        budgets: turnBudgets,
       })
       return
     }
