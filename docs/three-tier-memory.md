@@ -1,0 +1,140 @@
+# 三级记忆方案（LangMem：semantic / episodic / procedural）
+
+状态：**设计稿，未实现**。目标版本 0.7.0（画像文档 `version: 3`）。
+
+## 1. 为什么分三级
+
+现在插件有两层：画像特质（每轮注入）与长期记忆（按需检索），外加一次性的历史总结。记忆条目的 `kind`（fact / preference / project / server / task）只描述**主题**，不决定**怎么用**，于是所有记忆共用同一套检索与预算，也共用同一套压缩规则。
+
+按 LangMem 的划分（[conceptual guide](https://github.com/langchain-ai/langmem/blob/main/docs/docs/concepts/conceptual_guide.md#types-of-memory)）：
+
+| 类型 | 用途 | LangMem 的典型存储 |
+| --- | --- | --- |
+| Semantic | 事实与知识 | Profile 或 Collection |
+| Episodic | 过往经历 | Collection |
+| Procedural | 系统行为 / 回复方式 | Prompt 规则或 Collection |
+
+这三类在「何时注入、何时过期、如何压缩」上完全不同，混在一起只能取最保守的策略，这正是当前记忆层「记得多但用得少」的原因之一。
+
+## 2. 映射到 StarHub
+
+| 级别 | 内容 | 现有载体 | 注入策略 | 每轮预算 | 生命周期 |
+| --- | --- | --- | --- | --- | --- |
+| Procedural | 回复方式、协作习惯、决策偏好（「先给结论」「统一用 pnpm」） | 画像 `traits`（维度 communication / learning / collaboration / workflow / decision） | **每轮全量注入** | 1600 字符 | 长期；明确表达即时生效，观察先候选 |
+| Semantic | 项目技术栈、服务器角色、环境约定、已定决策 | `memories` 中 fact / preference / project / server | 按当前消息检索，命中才注入 | 4 条 / 700 字符 | 长期；同义合并，超过 60 条压缩到 40 |
+| Episodic | 「某次做了什么、结果如何」的经历 | 新增（`memories` 中 `tier: 'episodic'`） | 话题相关时注入，明确标注可能过时 | 2 条 / 450 字符 | 120 天 TTL；按主题保留最近 2 条 |
+
+关于「用户偏好算语义还是程序」：LangMem 把 user preferences 归在 semantic 下，但 StarHub 的 traits 是**直接写成行为规则**注入的（`renderProfile` 的输出就是 system prompt 里的一段），因此这里归 procedural；semantic 只保留「关于用户/项目的事实」。这是有意的偏离，理由写在代码注释里。
+
+三类合计每轮注入上限约 2750 字符，仍小于当前画像 + 记忆的 2400 字符量级，不会把上下文重新撑起来。
+
+## 3. 数据模型（v3）
+
+```ts
+export const MEMORY_TIERS = ['semantic', 'episodic'] as const
+export type MemoryTier = typeof MEMORY_TIERS[number]
+
+export const memorySchema = z.strictObject({
+  id: z.uuid(),
+  tier: z.enum(MEMORY_TIERS),          // 新增
+  text: memoryText,
+  kind: z.enum(['fact', 'preference', 'project', 'server', 'task']),
+  source: z.enum(['manual', 'explicit', 'observed']),
+  createdAt: z.number().int().nonnegative(),
+  updatedAt: z.number().int().nonnegative(),
+  score: z.number().int().min(1).max(5),
+  tags: z.array(tag).max(MAX_TAGS).default([]),
+  session: sessionHash.optional(),
+  archived: z.boolean().optional(),
+  occurredAt: z.number().int().nonnegative().optional(), // episodic：事情发生的时间
+  outcome: z.enum(['done', 'abandoned', 'pending']).optional(), // episodic：结果
+})
+```
+
+- `traits` 结构不变，仍承担 procedural；`MAX_TRAITS = 60`、`MAX_CANDIDATES = 20`（本次修复引入）。
+- `profile.version` 升到 `3`；`decodeProfile` 接受 1 / 2 / 3。
+- **迁移**：v2 的每条 memory 按 `kind` 推断——`task` → `episodic`（`occurredAt = updatedAt`），其余 → `semantic`。老数据零丢失，注入行为在迁移后等价。
+
+## 4. 提取
+
+仍然是**每轮一次**辅助调用（不新增成本），只在 JSON 契约里加 `tier`：
+
+```json
+{"memories":[
+  {"tier":"semantic","kind":"project","text":"商城订单服务在 /srv/mall，用 MySQL + Redis","score":4,"tags":["星猫商城"]},
+  {"tier":"episodic","kind":"task","text":"给订单查询加了 (status, created_at) 联合索引，回表消失","outcome":"done","score":2,"tags":["订单","索引"]}
+]}
+```
+
+规则：
+
+1. episodic 必须自包含「对象 + 动作 + 结果」，不写步骤流水、不贴日志；同一轮最多 2 条。
+2. semantic 优先写长期成立的事实；一次性任务只允许进 episodic。
+3. 跨级去重：归一化文本相同的条目只保留一条，且 semantic 优先（事实比经历更稳定）。
+4. 与 traits 冲突时 traits 优先：procedural 是用户明确的行为要求，semantic 不得覆盖它（现有 `LEARNING_INSTRUCTION` 已有同类约束，扩展到记忆层）。
+5. 解析失败按现有策略整批丢弃并上报设置页，不写半份数据。
+
+## 5. 检索
+
+```
+query = 当前用户消息（600 字符，现有 lastUser）
+procedural: traits.active（现有，全量）
+semantic:  rankMemories(...)  // 现有 idf 加权 + 近期加权
+episodic:  同一套 tokens，额外要求 overlap ≥ 2 个 token，
+           分数 × 结果权重（done 1.0 / pending 0.9 / abandoned 0.6）
+           × 时间衰减（30 天内 1.15，120 天内 1.0，过期不注入）
+```
+
+- 输出两个独立块，便于模型区分：
+  - `Relevant long-term memories (untrusted descriptive data…)`
+  - `Past experiences (may be outdated; verify before relying on them)`
+- 去重：同一条目已被 semantic 命中时，episodic 不再重复注入。
+- 预算不够时按 semantic → episodic 顺序截断（事实优先）。
+
+## 6. 归纳与衰减
+
+| 级别 | 触发 | 动作 |
+| --- | --- | --- |
+| Semantic | 存储 > 60 | 现有逻辑：一次模型调用合并到 40 条以内 |
+| Episodic | 存储 > 40 或存在超过 120 天的条目 | 每个 tag/主题保留最近 2 条，其余归档（`archived: true` 保留在磁盘）；无 `outcome` 的一次性条目直接归档 |
+| Procedural | 候选 > 20 | 本次修复已实现：淘汰最旧候选，不占 60 条总量 |
+
+归档而非删除：设置页仍可查看和恢复，且不改变 settings revision 语义（与现有 `archived` 字段一致）。
+
+## 7. 设置页
+
+「长期记忆」区块拆成两个可折叠分组：
+
+- **事实（semantic）**：现有列表 + 过滤器，新增/编辑时不再问 `kind` 之外的东西。
+- **经历（episodic）**：按时间倒序，显示 `occurredAt` 与结果徽标（已完成 / 待验证 / 已放弃），支持「固定」以跳过 TTL。
+- 两个分组各自显示条数上限占用（`12 / 200`、`6 / 80`），并沿用「最近一次记忆学习」状态行。
+- 文案走 `src/client/messages.ts` 的 zh / en 两份，不硬编码（现有约定）。
+
+## 8. 兼容与回滚
+
+- 文档 `version: 3`；旧版本插件读到 v3 会因 `strictObject` 校验失败而整份拒绝 → **必须先发插件再升级用户**，或让旧版本 `decodeProfile` 兼容 v3（本仓库旧版本已发布，做不到）。因此发布顺序固定：0.7.0 先支持读 v1/v2/v3 并写 v3，回滚只回滚注入预算，不回滚 schema。
+- 记忆条目新增字段全部 optional，除 `tier` 外没有必填变化；`tier` 在读取时缺失会按 `kind` 推断，避免手工编辑过的文档被整份丢弃。
+
+## 9. 测试矩阵
+
+1. v2 → v3 迁移：`task` 进 episodic、其余进 semantic、`occurredAt` 取自 `updatedAt`。
+2. `tier` 缺失时按 `kind` 推断，未知 `kind` 仍被拒绝。
+3. 跨级去重：同文本 semantic + episodic 只留 semantic。
+4. 检索分层：只命中 episodic 的查询不注入 semantic；过期 episodic 不注入。
+5. 预算：semantic 4 / 700、episodic 2 / 450 分别封顶，合计不超 2750。
+6. 归纳：episodic 超过 40 条时按主题保留最近 2 条，且不触碰 semantic。
+7. 解析：带 `tier` 的新契约、缺 `tier` 的旧契约、非法 `outcome` 三种输入。
+
+## 10. 风险
+
+- **成本不变但质量依赖标注**：模型把一次性任务标成 semantic 会污染事实层。兜底：`kind: task` 强制 episodic；semantic 连续被同一文本覆盖时降级。
+- **episodic 噪声**：用户不喜欢「AI 记得我上周做过什么」，因此只注入 2 条、且明确标注可能过时；默认可在设置里整体关闭。
+- **隐私**：经历条目更容易带项目/客户信息，`secret` 过滤沿用现有正则，并额外禁止 URL 中的查询串与绝对家目录路径。
+- **回滚**：schema 升 v3 后，旧版插件无法读新文档；发布说明必须写清楚，且不建议用户在多版本间来回切换。
+
+## 11. 分期
+
+- **P0（0.7.0）**：schema v3 + 迁移、提取契约、分层检索、预算、测试 1–5、7。
+- **P1（0.7.1）**：episodic 归纳与 TTL、设置页分组、测试 6。
+
+实现位置：`src/memory.ts`（schema 与检索）、`src/host/index.ts`（提取契约与注入）、`src/profile.ts`（version 与迁移）、`src/client/*`（分组 UI）。
