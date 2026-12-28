@@ -5,7 +5,9 @@ import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { decodeProfile, DIMENSIONS, manualChange, MAX_TRAIT_LENGTH, NAMESPACE, renderProfile, saveTrait } from '../profile.ts'
 import type { Dimension, Profile, Trait } from '../profile.ts'
-import { manualMemory, MEMORY_KINDS, MEMORY_TIERS, tierOf } from '../memory.ts'
+import {
+  manualMemory, MAX_EPISODIC, MAX_MEMORIES, MEMORY_COMPACT_TO, MEMORY_KINDS, MEMORY_TIERS, tierOf,
+} from '../memory.ts'
 import type { MemoryKind, MemoryTier } from '../memory.ts'
 import type { HistoryStatus } from '../host/history.ts'
 import { messages } from './messages.ts'
@@ -13,6 +15,7 @@ import style from './settings.module.css'
 
 const HISTORY_URL = '/starhub-user-profile/history'
 const LEARNING_URL = '/starhub-user-profile/learning'
+const COMPACT_URL = '/starhub-user-profile/compact'
 /** Long memory stores render in pages so opening Settings stays responsive. */
 const MEMORY_PAGE = 40
 
@@ -138,6 +141,9 @@ function Settings({ form, language }: SettingsProps) {
   const visibleTraits = profile.traits.filter(trait => filter === 'all' || trait.dimension === filter)
   const percent = job && job.total > 0 ? Math.min(100, Math.round(job.processed / job.total * 100)) : 0
   const memories = profile.memories ?? []
+  const semanticCount = memories.filter(memory => tierOf(memory) === 'semantic').length
+  const episodicCount = memories.filter(memory => tierOf(memory) === 'episodic').length
+  const compacting = learning?.state === 'running' && learning.reason === 'compact'
   const normalizedQuery = memoryQuery.trim().toLowerCase()
   const visibleMemories = memories
     .filter(memory => memoryTier === 'all' || tierOf(memory) === memoryTier)
@@ -146,7 +152,7 @@ function Settings({ form, language }: SettingsProps) {
   const learningText = learning === undefined || learning.state === 'idle'
     ? copy.learningIdle
     : learning.state === 'running'
-      ? copy.learningRunning
+      ? compacting ? copy.compacting : copy.learningRunning
       : learning.state === 'done'
         // The background tidy-up reports itself through `reason`, so a pass that
         // only compacted memories does not read as "added 0 memories".
@@ -193,6 +199,20 @@ function Settings({ form, language }: SettingsProps) {
       return false
     } finally {
       setSaving(false)
+    }
+  }
+
+  async function compactMemories(): Promise<void> {
+    setNotice('')
+    setError('')
+    try {
+      const response = await fetch(COMPACT_URL, { method: 'POST', credentials: 'same-origin' })
+      if (!response.ok) { setError(copy.compactFailed); return }
+      const result = await response.json() as { started?: boolean }
+      setNotice(result.started === true ? copy.compactStarted : copy.compactNothing)
+      await readLearning()
+    } catch {
+      setError(copy.compactFailed)
     }
   }
 
@@ -338,8 +358,14 @@ function Settings({ form, language }: SettingsProps) {
       <p className={style.muted}>{copy.memoryIntro}</p>
       <div className={style.historyMeta}>
         <span role="status">{copy.learningTitle}: {learningText}</span>
-        <span className={style.muted}>{copy.memoryCount(memories.length)}</span>
+        <span className={style.muted}>{copy.memoryCapacity(semanticCount, MAX_MEMORIES, episodicCount, MAX_EPISODIC)}</span>
       </div>
+      {semanticCount > MEMORY_COMPACT_TO && <div className={style.historyActions}>
+        <button type="button" className={style.button} disabled={disabled || compacting}
+          onClick={() => void compactMemories()}>
+          {compacting ? copy.compacting : copy.compactStart}
+        </button>
+      </div>}
       <div className={style.fields}>
         <label>{copy.memorySearch}
           <input value={memoryQuery} disabled={disabled}

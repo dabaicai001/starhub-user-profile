@@ -144,6 +144,8 @@ const QUERY_CHARS = 600
 const MEMORY_MATERIAL_CHARS = 4_000
 /** Same-origin route the settings page polls for the last memory-learning outcome. */
 const LEARNING_ROUTE = '/starhub-user-profile/learning'
+/** Same-origin route that starts a manual memory tidy-up. */
+const COMPACT_ROUTE = '/starhub-user-profile/compact'
 /** Semantic entries one compaction call may cover. */
 const COMPACT_CHUNK = 20
 /** A chunk this small is kept as it is when the model still cannot answer it. */
@@ -152,6 +154,10 @@ const COMPACT_MIN_CHUNK = 4
 const COMPACT_MAX_TOKENS = 4_096
 /** Model calls one compaction pass may spend, so a broken route cannot spin. */
 const COMPACT_ATTEMPTS = 8
+/** A manual tidy-up may run several passes to reach the target size. */
+const COMPACT_MANUAL_PASSES = 6
+/** Upper bound for one manual tidy-up, including model latency. */
+const COMPACT_MANUAL_TIMEOUT_MS = 10 * 60_000
 /** Backoff after a failed or truncated pass, so it is not retried on every write. */
 const COMPACT_BACKOFF_MS = 30 * 60_000
 
@@ -276,6 +282,7 @@ export function apply(ctx: Context, config: ConfigValues): void {
   let memoryQueue: { text: string; session: string; sessionId: string; route: Route; generation: number }[] = []
   let memoryTimer: ReturnType<typeof setTimeout> | undefined
   let memoryActive: AbortController | undefined
+  let manualCompact: AbortController | undefined
   /** Last memory-learning outcome, surfaced to the settings page. */
   let learningStatus: { state: 'idle' | 'running' | 'done' | 'skipped' | 'failed'; at: number; added: number; reason?: string } =
     { state: 'idle', at: 0, added: 0 }
@@ -450,61 +457,113 @@ export function apply(ctx: Context, config: ConfigValues): void {
    * Episodes are carried over untouched: they are bounded by their own limit and
    * expire by time, not by topic merging.
    */
-  async function consolidate(route: Route, lifetime: AbortSignal, sessionId: string): Promise<void> {
-    const profile = read()
-    if (!profile?.enabled) return
-    const all = decodeMemories(profile.memories)
-    const current = all.filter(memory => tierOf(memory) === 'semantic')
-    if (current.length <= MEMORY_COMPACT_AT || Date.now() < nextCompactAt) return
-    const kept = current.filter(memory => memory.pinned === true || memory.source === 'manual')
-    const target = current.filter(memory => memory.pinned !== true && memory.source !== 'manual')
-    if (target.length === 0) return
-    const chunks = chunksOf(target, COMPACT_CHUNK)
-    const budget: CompactBudget = { attempts: COMPACT_ATTEMPTS, reason: '' }
-    const merged: Memory[] = []
-    let truncated = 0
-    for (const chunk of chunks) {
-      const compacted = await compactChunk(route, chunk, sessionId, lifetime, budget)
-      if (compacted === undefined) {
-        truncated += 1
-        merged.push(...chunk)
-        continue
+  async function consolidate(route: Route, lifetime: AbortSignal, sessionId: string, manual = false): Promise<void> {
+    const initial = read()
+    if (!initial?.enabled) {
+      if (manual && learningStatus.state === 'running') {
+        learningStatus = { state: 'skipped', at: Date.now(), added: 0, reason: 'disabled' }
       }
-      merged.push(...compacted)
+      return
     }
-    const semantic = merged.length + kept.length
-    // No shrink means the model merged nothing: another pass on the next write
-    // would just repeat the same calls, so back off and keep the store as is.
-    if (semantic >= current.length) {
-      nextCompactAt = Date.now() + COMPACT_BACKOFF_MS
+    const generation = initial.editGeneration
+    const passes = manual ? COMPACT_MANUAL_PASSES : 1
+    for (let pass = 0; pass < passes; pass += 1) {
+      const profile = read()
+      if (!profile?.enabled || profile.editGeneration !== generation) {
+        if (manual && learningStatus.state === 'running') {
+          learningStatus = {
+            state: 'skipped', at: Date.now(), added: 0,
+            reason: profile?.enabled ? 'edited' : 'disabled',
+          }
+        }
+        return
+      }
+      const all = decodeMemories(profile.memories)
+      const current = all.filter(memory => tierOf(memory) === 'semantic')
+      // Automatic passes start above the high-water mark and stop once one pass
+      // has shrunk the store; a manual tidy-up keeps going down to the documented
+      // target, which is stricter than the automatic trigger.
+      const floor = manual ? MEMORY_COMPACT_TO : MEMORY_COMPACT_AT
+      if (current.length <= floor) {
+        if (manual && learningStatus.state === 'running') {
+          learningStatus = {
+            state: 'done', at: Date.now(), added: learningStatus.added,
+            reason: `compacted to ${current.length}`,
+          }
+        }
+        return
+      }
+      if (!manual && Date.now() < nextCompactAt) return
+      const kept = current.filter(memory => memory.pinned === true || memory.source === 'manual')
+      const target = current.filter(memory => memory.pinned !== true && memory.source !== 'manual')
+      if (target.length === 0) {
+        if (manual && learningStatus.state === 'running') {
+          learningStatus = {
+            state: 'done', at: Date.now(), added: learningStatus.added,
+            reason: 'nothing to compact',
+          }
+        }
+        return
+      }
+      const chunks = chunksOf(target, COMPACT_CHUNK)
+      // Every chunk must get a chance even when the store is at its 200-entry
+      // cap; with only eight calls the last chunks were silently left behind.
+      const budget: CompactBudget = { attempts: Math.max(COMPACT_ATTEMPTS, chunks.length * 3), reason: '' }
+      const merged: Memory[] = []
+      let truncated = 0
+      for (const chunk of chunks) {
+        const compacted = await compactChunk(route, chunk, sessionId, lifetime, budget)
+        if (compacted === undefined) {
+          truncated += 1
+          merged.push(...chunk)
+          continue
+        }
+        merged.push(...compacted)
+      }
+      const semantic = merged.length + kept.length
+      // No shrink means the model merged nothing: another pass on the next write
+      // would just repeat the same calls, so back off and keep the store as is.
+      if (semantic >= current.length) {
+        nextCompactAt = Date.now() + COMPACT_BACKOFF_MS
+        learningStatus = {
+          state: 'failed', at: Date.now(), added: 0,
+          reason: `compact ${truncated}/${chunks.length} ${budget.reason}`,
+        }
+        return
+      }
+      const latest = read()
+      const descriptor = ctx.settings.describe().find(entry => entry.ns === NAMESPACE)
+      if (!latest?.enabled || !descriptor) return
+      // A pass spans several calls; a manual edit made meanwhile must win. The
+      // turn's own extraction already succeeded, so its status stays as it is and
+      // the next write simply tries the tidy-up again.
+      if (latest.editGeneration !== generation) {
+        console.warn('[starhub-user-profile] Memory compaction skipped: the profile was edited meanwhile.')
+        if (manual && learningStatus.state === 'running') {
+          learningStatus = { state: 'skipped', at: Date.now(), added: 0, reason: 'edited' }
+        }
+        return
+      }
+      const episodes = all.filter(memory => tierOf(memory) === 'episodic')
+      await ctx.settings.update(NAMESPACE, {
+        document: JSON.stringify({ ...latest, memories: trimMemories([...merged, ...kept, ...episodes]) }),
+      }, descriptor.revision)
+      // A truncated chunk means this route's budget is too tight for the batch:
+      // retry later instead of paying for the same split on every write.
+      nextCompactAt = truncated > 0 ? Date.now() + COMPACT_BACKOFF_MS : 0
       learningStatus = {
-        state: 'failed', at: Date.now(), added: 0,
-        reason: `compact ${truncated}/${chunks.length} ${budget.reason}`,
+        state: 'done', at: Date.now(), added: learningStatus.added,
+        reason: `compacted ${current.length}→${semantic}`,
       }
-      return
+      console.warn(`[starhub-user-profile] Memories compacted ${current.length}→${semantic}.`)
+      if (!manual) return
     }
-    const latest = read()
-    const descriptor = ctx.settings.describe().find(entry => entry.ns === NAMESPACE)
-    if (!latest?.enabled || !descriptor) return
-    // A pass spans several calls; a manual edit made meanwhile must win. The
-    // turn's own extraction already succeeded, so its status stays as it is and
-    // the next write simply tries the tidy-up again.
-    if (latest.editGeneration !== profile.editGeneration) {
-      console.warn('[starhub-user-profile] Memory compaction skipped: the profile was edited meanwhile.')
-      return
+    if (manual && learningStatus.state === 'running') {
+      learningStatus = {
+        state: 'done', at: Date.now(), added: learningStatus.added,
+        reason: 'compaction pass limit reached',
+      }
     }
-    const episodes = all.filter(memory => tierOf(memory) === 'episodic')
-    await ctx.settings.update(NAMESPACE, {
-      document: JSON.stringify({ ...latest, memories: trimMemories([...merged, ...kept, ...episodes]) }),
-    }, descriptor.revision)
-    // A truncated chunk means this route's budget is too tight for the batch:
-    // retry later instead of paying for the same split on every write.
-    nextCompactAt = truncated > 0 ? Date.now() + COMPACT_BACKOFF_MS : 0
-    learningStatus = {
-      state: 'done', at: Date.now(), added: learningStatus.added,
-      reason: `compacted ${current.length}→${semantic}`,
-    }
-    console.warn(`[starhub-user-profile] Memories compacted ${current.length}→${semantic}.`)
   }
 
   /**
@@ -635,6 +694,63 @@ export function apply(ctx: Context, config: ConfigValues): void {
         response.end(body)
       },
     }), 'user profile learning status route')
+
+    child.effect(() => child.webServer.register({
+      kind: 'exact',
+      path: COMPACT_ROUTE,
+      handler: async (request: IncomingMessage, response: ServerResponse) => {
+        if (request.method !== 'POST') {
+          response.writeHead(405, { allow: 'POST' })
+          response.end()
+          return
+        }
+        if (manualCompact !== undefined || memoryActive !== undefined || active !== undefined) {
+          reply(response, 409, { error: 'busy' })
+          return
+        }
+        const selection = (ctx.get('agentDefaultModel') as
+          { currentSelection(): { provider: string; model: string } } | undefined)?.currentSelection()
+        if (selection === undefined) {
+          reply(response, 503, { error: 'no default model' })
+          return
+        }
+        const profile = read()
+        if (!profile?.enabled) {
+          reply(response, 409, { error: 'disabled' })
+          return
+        }
+        const semantic = decodeMemories(profile.memories).filter(memory => tierOf(memory) === 'semantic')
+        if (semantic.length <= MEMORY_COMPACT_TO ||
+          !semantic.some(memory => memory.pinned !== true && memory.source !== 'manual')) {
+          reply(response, 200, { started: false, reason: 'nothing' })
+          return
+        }
+        const controller = new AbortController()
+        manualCompact = controller
+        learningStatus = { state: 'running', at: Date.now(), added: 0, reason: 'compact' }
+        const route: Route = { provider: selection.provider, model: selection.model }
+        void ctx.agents.withoutInitiator(async () => {
+          const lifetime = AbortSignal.any([controller.signal, AbortSignal.timeout(COMPACT_MANUAL_TIMEOUT_MS)])
+          try {
+            await consolidate(route, lifetime, NAMESPACE, true)
+            if (learningStatus.state === 'running') {
+              learningStatus = { state: 'done', at: Date.now(), added: 0, reason: 'compaction finished' }
+            }
+          } catch (error: unknown) {
+            const conflict = error instanceof Error && 'code' in error && error.code === 'SETTINGS_CONFLICT'
+            learningStatus = {
+              state: 'failed', at: Date.now(), added: 0, reason: conflict ? 'conflict' : failure(error),
+            }
+            if (!controller.signal.aborted && !disposed) {
+              console.warn(`[starhub-user-profile] Manual memory compaction failed: ${conflict ? 'settings conflict' : failure(error)}`)
+            }
+          } finally {
+            manualCompact = undefined
+          }
+        })
+        reply(response, 202, { started: true })
+      },
+    }), 'user profile manual compaction route')
   })
 
   ctx.on('settings/document-updated', (ns) => {
@@ -719,6 +835,7 @@ export function apply(ctx: Context, config: ConfigValues): void {
     if (timer) clearTimeout(timer)
     if (memoryTimer) clearTimeout(memoryTimer)
     memoryActive?.abort()
+    manualCompact?.abort()
     pending = []
     memoryQueue = []
     active?.controller.abort()
