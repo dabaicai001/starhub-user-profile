@@ -32,7 +32,7 @@ test('version 2 documents migrate into explicit semantic and episodic layers', (
   })
   const profile = decodeProfile(document)
   assert.ok(profile)
-  assert.equal(profile.version, 3)
+  assert.equal(profile.version, 4)
   const [fact, episode] = profile.memories
   assert.equal(fact?.tier, 'semantic')
   assert.equal(episode?.tier, 'episodic')

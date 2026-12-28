@@ -147,7 +147,8 @@ function Settings({ form, language }: SettingsProps) {
   const normalizedQuery = memoryQuery.trim().toLowerCase()
   const visibleMemories = memories
     .filter(memory => memoryTier === 'all' || tierOf(memory) === memoryTier)
-    .filter(memory => normalizedQuery === '' || `${memory.text} ${memory.tags.join(' ')}`.toLowerCase().includes(normalizedQuery))
+    .filter(memory => normalizedQuery === '' ||
+      `${memory.text} ${memory.project ?? ''} ${memory.tags.join(' ')}`.toLowerCase().includes(normalizedQuery))
   const shownMemories = visibleMemories.slice(0, memoryLimit)
   const learningText = learning === undefined || learning.state === 'idle'
     ? copy.learningIdle
@@ -422,6 +423,7 @@ function Settings({ form, language }: SettingsProps) {
                   <span className={`${style.badge}${tierOf(memory) === 'episodic' ? ` ${style.candidate}` : ''}`}>
                     {copy.memoryTier[tierOf(memory)]}
                   </span>
+                  {memory.project === undefined ? copy.memoryGlobal : `${copy.memoryProject}: ${memory.project}`} ·{' '}
                   {copy.memoryKind[memory.kind]} · {copy.sources[memory.source]} · {new Date(memory.occurredAt ?? memory.updatedAt).toLocaleString(language)}
                   {tierOf(memory) === 'episodic' ? ` · ${copy.memoryOutcome[memory.outcome ?? 'pending']}` : ''}
                   {memory.pinned === true ? ` · ${copy.memoryPinned}` : ''}

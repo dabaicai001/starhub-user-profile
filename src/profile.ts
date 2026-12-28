@@ -79,13 +79,30 @@ const documentV3 = z.strictObject({
   memories: z.array(memorySchema).max(MAX_MEMORIES + MAX_EPISODIC).default([]),
 }).refine(uniqueTraits)
 
+/**
+ * Version 4: every memory may name the workspace project it belongs to, so a
+ * profile shared by many projects only recalls the current one's memories.
+ * `project` is optional: older, manual and profile-wide entries stay visible
+ * everywhere, and a background pass attributes legacy entries from their
+ * session cwd (or tags when the session is gone).
+ */
+const documentV4 = z.strictObject({
+  version: z.literal(4),
+  enabled: z.boolean(),
+  autoLearn: z.boolean(),
+  sshSummary: z.boolean().default(false),
+  editGeneration: z.number().int().nonnegative(),
+  traits: z.array(traitSchema).max(MAX_TRAITS),
+  memories: z.array(memorySchema).max(MAX_MEMORIES + MAX_EPISODIC).default([]),
+}).refine(uniqueTraits)
+
 export type Trait = z.infer<typeof traitSchema>
 export type Dimension = Trait['dimension']
-export type Profile = z.infer<typeof documentV3>
+export type Profile = z.infer<typeof documentV4>
 export type { Memory }
 
 export const EMPTY_DOCUMENT = JSON.stringify({
-  version: 3, enabled: false, autoLearn: false, sshSummary: false, editGeneration: 0, traits: [], memories: [],
+  version: 4, enabled: false, autoLearn: false, sshSummary: false, editGeneration: 0, traits: [], memories: [],
 } satisfies Profile)
 
 /**
@@ -109,17 +126,22 @@ export function decodeProfile(value: unknown): Profile | undefined {
   if (typeof value !== 'string' || value.length > 400_000) return undefined
   let parsed: unknown
   try { parsed = JSON.parse(value) } catch { return undefined }
-  const current = documentV3.safeParse(parsed)
+  const current = documentV4.safeParse(parsed)
   if (current.success) return current.data
+  const previousV3 = documentV3.safeParse(parsed)
+  if (previousV3.success) {
+    const { version: _version, ...rest } = previousV3.data
+    return { ...rest, version: 4 }
+  }
   const previous = documentV2.safeParse(parsed)
   if (previous.success) {
     const { version: _version, ...rest } = previous.data
-    return { ...rest, version: 3, memories: rest.memories.map(migrateMemory) }
+    return { ...rest, version: 4, memories: rest.memories.map(migrateMemory) }
   }
   const legacy = documentV1.safeParse(parsed)
   if (!legacy.success) return undefined
   const { version: _version, ...rest } = legacy.data
-  return { ...rest, version: 3, memories: [] }
+  return { ...rest, version: 4, memories: [] }
 }
 
 /** Tolerate a stored array whose entries no longer validate. */

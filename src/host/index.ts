@@ -5,6 +5,7 @@ import schema from '@deepseek-ai/schemastery'
 import type {} from '@deepseek-ai/dsh-agent'
 import type { AssistantMessage, Session, UserMessage } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-settings'
+import type {} from '@deepseek-ai/dsh-session-query'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import {
   decodeProfile, DIMENSIONS, EMPTY_DOCUMENT, NAMESPACE, renderProfile,
@@ -17,8 +18,9 @@ import { complete } from './model.ts'
 import type { Route } from './model.ts'
 import { installSshSummary, SSH_SUMMARY_SERVICE } from './ssh.ts'
 import {
-  applyCompaction, decodeMemories, EPISODE_MERGE_AT, MEMORY_COMPACT_AT, MEMORY_COMPACT_TO, mergeEpisodes, parseCompactMemories,
-  parseMemories, rankEpisodes, rankMemories, renderEpisodes, renderMemories, tierOf, trimMemories, upsertMemory,
+  applyCompaction, assignProjects, decodeMemories, EPISODE_MERGE_AT, MEMORY_COMPACT_AT, MEMORY_COMPACT_TO, mergeEpisodes,
+  normalizeProject, parseCompactMemories, parseMemories, projectOfCwd, rankEpisodes, rankMemories, renderEpisodes,
+  renderMemories, scopeMemories, tierOf, trimMemories, upsertMemory,
 } from '../memory.ts'
 import type { Memory, MemoryProposal } from '../memory.ts'
 
@@ -89,6 +91,11 @@ export interface ContextPressure {
   contextWindow?: number
 }
 
+/** The slice of DSH's session query service used to attribute legacy memories. */
+interface SessionLister {
+  listSessions(signal?: AbortSignal): Promise<readonly { header: { id: string; cwd?: string } }[]>
+}
+
 interface TokenMeter {
   contextPressure(session: Session): ContextPressure | undefined
 }
@@ -114,16 +121,19 @@ function budgetsFor(contextWindow: number | undefined): Budgets {
  * @param memories - complete stored memory list.
  * @param material - this turn's authored text and answer.
  * @param now - clock for episode age filtering.
+ * @param project - current workspace project; limits known entries to it.
  * @returns at most the semantic and episodic matches for the material.
  */
 export function memoriesForExtraction(
   memories: readonly Memory[],
   material: string,
   now = Date.now(),
+  project?: string,
 ): Memory[] {
+  const scoped = scopeMemories(memories, project)
   return [
-    ...rankMemories(memories, material, EXTRACTION_KNOWN_SEMANTIC),
-    ...rankEpisodes(memories, material, now, EXTRACTION_KNOWN_EPISODIC),
+    ...rankMemories(scoped, material, EXTRACTION_KNOWN_SEMANTIC),
+    ...rankEpisodes(scoped, material, now, EXTRACTION_KNOWN_EPISODIC),
   ]
 }
 
@@ -192,6 +202,7 @@ semantic: facts and knowledge that stay true until corrected - an ongoing projec
 episodic: one past experience - what was actually done and how it ended. It is a memory of an event, never a standing rule, and it will be forgotten after a while.
 Do not record one-off tasks as semantic, chit-chat, credentials, hostnames with access details, personal identifiers, or the contents of quoted code and logs.
 Use the user's language. At most six items, one line each, each self-contained and understandable without this conversation. At most two episodic items per turn.
+The input's project is the workspace this memory was learned in (null when unknown); tag project-specific items with that project name, and with another project's name when the item is clearly about that other project.
 Skip anything already covered by the given memories, or restate it with the same meaning only when the new material corrects it.
 Return only JSON shaped as {"memories":[{"tier":"semantic","kind":"project","text":"one short memory","score":3,"tags":["tag"]},{"tier":"episodic","kind":"task","text":"what was done and how it ended","outcome":"done","score":2,"tags":["tag"]}]}. tier is semantic or episodic. kind is one of fact, preference, project, server, task; kind task is always episodic. outcome is done, pending or abandoned and only applies to episodic. score is 1-5 (5 = always relevant). Return {"memories":[]} when the turn carries nothing durable.`
 
@@ -279,7 +290,14 @@ export function apply(ctx: Context, config: ConfigValues): void {
   let pending: Pending[] = []
   let timer: ReturnType<typeof setTimeout> | undefined
   let active: { controller: AbortController; generation: number } | undefined
-  let memoryQueue: { text: string; session: string; sessionId: string; route: Route; generation: number }[] = []
+  let memoryQueue: {
+    text: string
+    session: string
+    sessionId: string
+    route: Route
+    generation: number
+    project?: string
+  }[] = []
   let memoryTimer: ReturnType<typeof setTimeout> | undefined
   let memoryActive: AbortController | undefined
   let manualCompact: AbortController | undefined
@@ -289,13 +307,80 @@ export function apply(ctx: Context, config: ConfigValues): void {
   /** Wall-clock time before which a failed compaction is not retried. */
   let nextCompactAt = 0
   let disposed = false
+  /** Session query available in this composition; used only to attribute legacy memories. */
+  let sessionQuery: SessionLister | undefined
+  let backfillController: AbortController | undefined
+  /** Unassigned-memory signature already scanned, so a no-op backfill is not retried. */
+  let backfillSignature: string | undefined
 
   const read = () => decodeProfile(config.document.get())
+  /**
+   * Give memories written before project scoping their project. The session
+   * header holds the cwd, so a memory's hashed session id maps back to the
+   * workspace it was learned in; entries whose session is gone fall back to
+   * project-name tags. Runs in the background and re-reads the profile right
+   * before writing, so an edit made while sessions are listed always wins.
+   */
+  async function ensureProjects(): Promise<void> {
+    if (disposed || backfillController !== undefined || sessionQuery === undefined) return
+    const before = read()
+    if (before === undefined) return
+    const pending = before.memories.filter(memory => memory.source !== 'manual' && memory.project === undefined)
+    if (pending.length === 0) return
+    const signature = pending.map(memory => memory.id).join(',')
+    if (signature === backfillSignature) return
+    const controller = new AbortController()
+    backfillController = controller
+    try {
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)])
+      const records = await sessionQuery.listSessions(signal)
+      if (signal.aborted || disposed) return
+      // An empty store at startup may mean the session index is not ready yet;
+      // leave the signature unset so the next turn retries the attribution.
+      if (records.length === 0) return
+      const sessionProjects = new Map<string, string>()
+      const knownProjects = new Set<string>()
+      for (const record of records) {
+        const project = projectOfCwd(record.header.cwd)
+        if (project === undefined) continue
+        knownProjects.add(project)
+        sessionProjects.set(createHash('sha256').update(record.header.id).digest('hex'), project)
+      }
+      const initial = assignProjects(before.memories, sessionProjects, knownProjects)
+      if (!initial.changed) {
+        backfillSignature = signature
+        return
+      }
+      const latest = read()
+      if (latest === undefined || latest.editGeneration !== before.editGeneration) return
+      const assigned = assignProjects(latest.memories, sessionProjects, knownProjects)
+      if (!assigned.changed) return
+      const descriptor = ctx.settings.describe().find(entry => entry.ns === NAMESPACE)
+      if (descriptor === undefined || !ctx.settings.writable) return
+      await ctx.settings.update(NAMESPACE, {
+        document: JSON.stringify({ ...latest, memories: assigned.memories }),
+      }, descriptor.revision)
+      backfillSignature = assigned.memories
+        .filter(memory => memory.source !== 'manual' && memory.project === undefined)
+        .map(memory => memory.id).join(',')
+    } catch (error: unknown) {
+      if (!controller.signal.aborted && !disposed) {
+        console.warn(`[starhub-user-profile] Memory project backfill skipped: ${failure(error)}`)
+      }
+    } finally {
+      if (backfillController === controller) backfillController = undefined
+    }
+  }
+
   ctx.inject([SSH_SUMMARY_SERVICE, 'starhub-turn-target'], child => {
     installSshSummary(child, () => read()?.sshSummary === true)
   })
   ctx.inject(['webServer', 'sessionQuery', 'agentDefaultModel'], child => {
     installHistory(child, read)
+  })
+  ctx.inject(['sessionQuery'], child => {
+    sessionQuery = child.sessionQuery
+    void ensureProjects()
   })
 
   async function runNextBatch(): Promise<void> {
@@ -357,12 +442,14 @@ export function apply(ctx: Context, config: ConfigValues): void {
       .filter((part): part is string => typeof part === 'string' && part !== '')
       .join('\n---\n')
     if (material.length < 40) return
+    const project = projectOfCwd(session.header.cwd)
     memoryQueue.push({
       text: material.slice(0, MEMORY_MATERIAL_CHARS * 2),
       session: createHash('sha256').update(session.id).digest('hex'),
       sessionId: session.id,
       route,
       generation,
+      ...(project === undefined ? {} : { project }),
     })
     memoryQueue = memoryQueue.slice(-6)
     scheduleMemory()
@@ -398,10 +485,12 @@ export function apply(ctx: Context, config: ConfigValues): void {
       // Send only memories related to this turn's material. Sending the whole
       // store made every extraction call grow with the store (hundreds of
       // entries, tens of thousands of tokens) until a provider rejected it as
-      // context overflow. Upsert still deduplicates against the full store.
-      const related = memoriesForExtraction(profile.memories ?? [], next.text)
+      // context overflow. Upsert still deduplicates against the full project.
+      const related = memoriesForExtraction(profile.memories ?? [], next.text, Date.now(), next.project)
       const known = related.map(({ text, kind, score }) => ({ text, kind, score }))
-      const answer = await complete(ctx, next.route, MEMORY_INSTRUCTION, { memories: known, material: next.text },
+      const answer = await complete(ctx, next.route, MEMORY_INSTRUCTION, {
+        project: next.project ?? null, memories: known, material: next.text,
+      },
         signal, NAMESPACE, undefined, next.sessionId)
       if (answer.text === '') {
         const reason = answer.error ?? `empty (${answer.finish})`
@@ -416,7 +505,7 @@ export function apply(ctx: Context, config: ConfigValues): void {
         return
       }
       let memories = profile.memories ?? []
-      for (const proposal of proposals) memories = upsertMemory(memories, proposal, next.session)
+      for (const proposal of proposals) memories = upsertMemory(memories, proposal, next.session, 'observed', next.project)
       // Repeated experiences are folded together instead of stacking one line per
       // occurrence (mem0 / Graphiti merge equivalent statements); pinned entries
       // are never folded.
@@ -505,17 +594,31 @@ export function apply(ctx: Context, config: ConfigValues): void {
         }
         return
       }
-      const chunks = chunksOf(target, COMPACT_CHUNK)
+      // Compact within each project: letting one call rewrite entries from two
+      // projects would merge their facts and lose the project they belong to.
+      const byProject = new Map<string, Memory[]>()
+      for (const memory of target) {
+        const key = normalizeProject(memory.project) ?? ''
+        const group = byProject.get(key) ?? []
+        group.push(memory)
+        byProject.set(key, group)
+      }
+      const chunks: { entries: Memory[]; project?: string }[] = []
+      for (const [key, group] of byProject) {
+        for (const entries of chunksOf(group, COMPACT_CHUNK)) {
+          chunks.push({ entries, ...(key === '' ? {} : { project: key }) })
+        }
+      }
       // Every chunk must get a chance even when the store is at its 200-entry
       // cap; with only eight calls the last chunks were silently left behind.
       const budget: CompactBudget = { attempts: Math.max(COMPACT_ATTEMPTS, chunks.length * 3), reason: '' }
       const merged: Memory[] = []
       let truncated = 0
       for (const chunk of chunks) {
-        const compacted = await compactChunk(route, chunk, sessionId, lifetime, budget)
+        const compacted = await compactChunk(route, chunk.entries, sessionId, lifetime, budget, chunk.project)
         if (compacted === undefined) {
           truncated += 1
-          merged.push(...chunk)
+          merged.push(...chunk.entries)
           continue
         }
         merged.push(...compacted)
@@ -574,7 +677,7 @@ export function apply(ctx: Context, config: ConfigValues): void {
    * pass. A chunk that runs out of the pass's call budget is kept as is.
    */
   async function compactChunk(route: Route, entries: readonly Memory[], sessionId: string,
-    lifetime: AbortSignal, budget: CompactBudget): Promise<Memory[] | undefined> {
+    lifetime: AbortSignal, budget: CompactBudget, project?: string): Promise<Memory[] | undefined> {
     if (budget.attempts <= 0 || lifetime.aborted) return undefined
     budget.attempts -= 1
     // Aim at the same ratio as the store-wide target (40 of 60), per chunk.
@@ -586,7 +689,7 @@ export function apply(ctx: Context, config: ConfigValues): void {
     budget.reason = answer.error ?? answer.finish
     const proposals = parseCompactMemories(answer.text).slice(0, entries.length)
     if (proposals.length > 0) {
-      const next = applyCompaction(entries, proposals)
+      const next = applyCompaction(entries, proposals, project)
       if (next.length > 0) return next
     }
     if (entries.length <= COMPACT_MIN_CHUNK) return undefined
@@ -595,7 +698,7 @@ export function apply(ctx: Context, config: ConfigValues): void {
     const results: Memory[] = []
     let failed = 0
     for (const half of halves) {
-      const compacted = await compactChunk(route, half, sessionId, lifetime, budget)
+      const compacted = await compactChunk(route, half, sessionId, lifetime, budget, project)
       if (compacted === undefined) {
         failed += 1
         results.push(...half)
@@ -639,7 +742,8 @@ export function apply(ctx: Context, config: ConfigValues): void {
       const pressure = pressureRatio(agent.session)
       if (pressure !== undefined && pressure >= SHORT_PROFILE_PRESSURE) return ''
       const turnBudgets = budgets.get(agent.session) ?? BASE_BUDGETS
-      return renderMemories(rankMemories(decodeMemories(profile.memories), query), turnBudgets.semantic)
+      const candidates = scopeMemories(decodeMemories(profile.memories), projectOfCwd(agent.session.header.cwd))
+      return renderMemories(rankMemories(candidates, query), turnBudgets.semantic)
     },
   }), 'user profile memory context')
 
@@ -656,7 +760,8 @@ export function apply(ctx: Context, config: ConfigValues): void {
       const pressure = pressureRatio(agent.session)
       if (pressure !== undefined && pressure >= SHORT_PROFILE_PRESSURE) return ''
       const turnBudgets = budgets.get(agent.session) ?? BASE_BUDGETS
-      return renderEpisodes(rankEpisodes(decodeMemories(profile.memories), query), Date.now(), turnBudgets.episodic)
+      const candidates = scopeMemories(decodeMemories(profile.memories), projectOfCwd(agent.session.header.cwd))
+      return renderEpisodes(rankEpisodes(candidates, query), Date.now(), turnBudgets.episodic)
     },
   }), 'user profile episodic context')
 
@@ -759,11 +864,13 @@ export function apply(ctx: Context, config: ConfigValues): void {
     const generation = profile?.autoLearn ? profile.editGeneration : undefined
     pending = pending.filter(item => item.generation === generation)
     if (active && active.generation !== generation) active.controller.abort()
+    void ensureProjects()
   })
 
   ctx.on('session/event', (session, event) => {
     if (session.header.origin === 'subagent') return
     if (event.type === 'turn/start') {
+      void ensureProjects()
       const profile = read()
       const model = ctx.agents.get(session.id)?.model.current()
       const turnBudgets = model === undefined ? BASE_BUDGETS : budgetsFor(windowFor({ provider: model.provider, model: model.model }))
@@ -836,6 +943,7 @@ export function apply(ctx: Context, config: ConfigValues): void {
     if (memoryTimer) clearTimeout(memoryTimer)
     memoryActive?.abort()
     manualCompact?.abort()
+    backfillController?.abort()
     pending = []
     memoryQueue = []
     active?.controller.abort()

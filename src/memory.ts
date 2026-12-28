@@ -51,11 +51,14 @@ export const MEMORY_COMPACT_TO = 40
 export const EPISODE_MERGE_AT = 30
 const MAX_TAGS = 8
 const MAX_TAG = 40
+/** Longest stored project key, which is a workspace directory basename. */
+export const MAX_PROJECT = 80
 
 const clean = /^[^\p{Cc}\p{Cf}]+$/u
 
 const memoryText = z.string().trim().min(1).max(MAX_MEMORY_TEXT).regex(clean)
 const tag = z.string().trim().min(1).max(MAX_TAG).regex(clean)
+const projectText = z.string().trim().min(1).max(MAX_PROJECT).regex(clean)
 
 export const memorySchema = z.strictObject({
   id: z.uuid(),
@@ -69,6 +72,11 @@ export const memorySchema = z.strictObject({
   /** 1 (trivia) … 5 (always worth recalling). */
   score: z.number().int().min(1).max(5),
   tags: z.array(tag).max(MAX_TAGS).default([]),
+  /**
+   * Workspace project this memory belongs to: the lowercased basename of the
+   * session's cwd. Absent means profile-wide (manual entries and legacy data).
+   */
+  project: projectText.optional(),
   /** Hashed session id that established the memory, never the raw id. */
   session: z.string().regex(/^[0-9a-f]{64}$/u).optional(),
   /** Retired entries stay on disk but are never retrieved. */
@@ -92,6 +100,55 @@ export type Memory = z.infer<typeof memorySchema>
  */
 export function tierOf(memory: Pick<Memory, 'tier' | 'kind'>): MemoryTier {
   return memory.tier ?? (memory.kind === 'task' ? 'episodic' : 'semantic')
+}
+
+/** Normalize a project key for storage and comparison. */
+export function normalizeProject(value: string | undefined): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const key = value.trim().toLowerCase()
+  return key === '' ? undefined : key.slice(0, MAX_PROJECT)
+}
+
+/**
+ * Derive the project key of a session working directory: its lowercased
+ * basename. Drive roots and empty paths have no project.
+ * @param cwd - canonical session working directory.
+ * @returns the project key, or undefined when the path names no workspace.
+ */
+export function projectOfCwd(cwd: string | undefined): string | undefined {
+  if (typeof cwd !== 'string') return undefined
+  const trimmed = cwd.trim().replace(/[\\/]+$/u, '')
+  if (trimmed === '') return undefined
+  const name = trimmed.slice(Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\')) + 1)
+  if (name === '' || /^[a-z]:$/iu.test(name)) return undefined
+  return normalizeProject(name)
+}
+
+/**
+ * Whether a stored project key or tag names the current project. A worktree or
+ * sibling directory such as `flowra-f14base` also counts as `flowra`.
+ */
+function namesProject(value: string, project: string): boolean {
+  const key = normalizeProject(value)
+  if (key === undefined) return false
+  return key === project || project.startsWith(`${key}-`) || project.startsWith(`${key}_`)
+}
+
+/**
+ * Keep the memories visible in one workspace project: entries assigned to the
+ * project, entries tagged with its name, and profile-wide (unassigned/manual)
+ * entries. When the session has no project, every entry is returned.
+ * @param memories - stored entries.
+ * @param project - current session project key.
+ * @returns a new array with only the eligible entries.
+ */
+export function scopeMemories(memories: readonly Memory[], project: string | undefined): Memory[] {
+  const key = normalizeProject(project)
+  if (key === undefined) return [...memories]
+  return memories.filter(memory =>
+    memory.project === undefined ||
+    namesProject(memory.project, key) ||
+    memory.tags.some(tag => namesProject(tag, key)))
 }
 
 /** A model-proposed memory before it owns an id and timestamps. */
@@ -143,16 +200,26 @@ export function upsertMemory(
   proposal: MemoryProposal,
   session?: string,
   source: Memory['source'] = 'observed',
+  project?: string,
 ): Memory[] {
   const normalized = normalizeTrait(proposal.text)
   if (normalized === '') return [...memories]
   const tier = proposal.tier ?? (proposal.kind === 'task' ? 'episodic' : 'semantic')
-  const existing = memories.find(memory => normalizeTrait(memory.text) === normalized)
+  const key = normalizeProject(project)
+  let existing = memories.find(memory =>
+    normalizeTrait(memory.text) === normalized && normalizeProject(memory.project) === key)
+  // A project-less observed memory predates project scoping; the first project
+  // that learns the same statement adopts it. Manual entries stay global.
+  if (existing === undefined && key !== undefined) {
+    existing = memories.find(memory => normalizeTrait(memory.text) === normalized &&
+      memory.project === undefined && memory.source !== 'manual')
+  }
   if (existing !== undefined) {
     // A fact never degrades into an experience; an experience becomes a fact
     // when the same statement is later learned as durable knowledge.
     const mergedTier = tierOf(existing) === 'semantic' ? 'semantic' : tier
     const { occurredAt: previousAt, outcome: previousOutcome, ...rest } = existing
+    const projectValue = key ?? normalizeProject(existing.project)
     const base: Memory = {
       ...rest,
       text: proposal.text,
@@ -161,6 +228,7 @@ export function upsertMemory(
       score: Math.max(existing.score, proposal.score),
       tags: [...new Set([...existing.tags, ...proposal.tags])].slice(0, MAX_TAGS),
       updatedAt: Date.now(),
+      ...(projectValue === undefined ? {} : { project: projectValue }),
       ...(session === undefined ? {} : { session }),
     }
     const merged: Memory = mergedTier === 'episodic'
@@ -179,6 +247,7 @@ export function upsertMemory(
     updatedAt: now,
     score: proposal.score,
     tags: [...new Set(proposal.tags)].slice(0, MAX_TAGS),
+    ...(key === undefined ? {} : { project: key }),
     ...(session === undefined ? {} : { session }),
     ...(tier === 'episodic' ? { occurredAt: now, outcome: proposal.outcome ?? 'pending' } : {}),
   }
@@ -384,21 +453,33 @@ export function mergeEpisodes(memories: readonly Memory[], threshold = 0.82): Me
   const episodes = memories.filter(memory => tierOf(memory) === 'episodic' &&
     memory.archived !== true && memory.pinned !== true)
   if (episodes.length < 2) return [...memories]
-  const groups = cluster(episodes.map(memory => memory.text), threshold)
+  // Experiences from different projects must never be folded into one entry:
+  // adding a project key to an older experience would make it unreachable there.
+  const byProject = new Map<string, Memory[]>()
+  for (const episode of episodes) {
+    const key = normalizeProject(episode.project) ?? ''
+    const group = byProject.get(key) ?? []
+    group.push(episode)
+    byProject.set(key, group)
+  }
   const dropped = new Set<string>()
   const merged = new Map<string, Memory>()
-  for (const group of groups) {
+  for (const group of byProject.values()) {
     if (group.length < 2) continue
-    const entries = group
-      .map(index => episodes[index])
-      .filter((entry): entry is Memory => entry !== undefined)
-      .sort((left, right) => (right.occurredAt ?? right.updatedAt) - (left.occurredAt ?? left.updatedAt))
-    const newest = entries[0]
-    if (newest === undefined) continue
-    const outcome = entries.find(entry => entry.outcome !== undefined && entry.outcome !== 'unknown')?.outcome
-    const tags = [...new Set(entries.flatMap(entry => entry.tags))].slice(0, MAX_TAGS)
-    merged.set(newest.id, { ...newest, tags, ...(outcome === undefined ? {} : { outcome }) })
-    for (const entry of entries.slice(1)) dropped.add(entry.id)
+    const clusters = cluster(group.map(memory => memory.text), threshold)
+    for (const indices of clusters) {
+      if (indices.length < 2) continue
+      const entries = indices
+        .map(index => group[index])
+        .filter((entry): entry is Memory => entry !== undefined)
+        .sort((left, right) => (right.occurredAt ?? right.updatedAt) - (left.occurredAt ?? left.updatedAt))
+      const newest = entries[0]
+      if (newest === undefined) continue
+      const outcome = entries.find(entry => entry.outcome !== undefined && entry.outcome !== 'unknown')?.outcome
+      const tags = [...new Set(entries.flatMap(entry => entry.tags))].slice(0, MAX_TAGS)
+      merged.set(newest.id, { ...newest, tags, ...(outcome === undefined ? {} : { outcome }) })
+      for (const entry of entries.slice(1)) dropped.add(entry.id)
+    }
   }
   if (dropped.size === 0) return [...memories]
   return memories.filter(memory => !dropped.has(memory.id)).map(memory => merged.get(memory.id) ?? memory)
@@ -457,8 +538,13 @@ export function parseCompactMemories(output: string): MemoryProposal[] {
  * @param proposals - accepted answer of that call.
  * @returns the chunk's replacement, deduplicated by normalized text.
  */
-export function applyCompaction(entries: readonly Memory[], proposals: readonly MemoryProposal[]): Memory[] {
+export function applyCompaction(
+  entries: readonly Memory[],
+  proposals: readonly MemoryProposal[],
+  project?: string,
+): Memory[] {
   const known = new Map(entries.map(memory => [normalizeTrait(memory.text), memory]))
+  const key = normalizeProject(project)
   const now = Date.now()
   const seen = new Set<string>()
   const next: Memory[] = []
@@ -467,9 +553,95 @@ export function applyCompaction(entries: readonly Memory[], proposals: readonly 
     if (normalized === '' || seen.has(normalized)) continue
     seen.add(normalized)
     const existing = known.get(normalized)
-    next.push(existing === undefined
+    const projectValue = key ?? normalizeProject(existing?.project)
+    const compacted: Memory = existing === undefined
       ? { id: crypto.randomUUID(), ...proposal, tier: 'semantic', source: 'observed', createdAt: now, updatedAt: now }
-      : { ...existing, ...proposal, tier: 'semantic', updatedAt: now })
+      : { ...existing, ...proposal, tier: 'semantic', updatedAt: now }
+    next.push(projectValue === undefined ? compacted : { ...compacted, project: projectValue })
   }
   return next
+}
+
+/** Result of assigning legacy memories to workspace projects. */
+export interface ProjectAssignment {
+  memories: Memory[]
+  changed: boolean
+}
+
+/**
+ * Attribute legacy memories to workspace projects. An entry's own session hash
+ * is authoritative (the session header records its cwd); entries without one
+ * fall back to a tag naming a known project, then to the project sharing the
+ * most tags with them. Manual entries and entries with no usable evidence stay
+ * profile-wide.
+ * @param memories - stored entries.
+ * @param sessionProjects - hashed session id → project key.
+ * @param knownProjects - all workspace keys seen in the profile.
+ * @returns the entries with projects assigned where possible.
+ */
+export function assignProjects(
+  memories: readonly Memory[],
+  sessionProjects: ReadonlyMap<string, string>,
+  knownProjects: Iterable<string>,
+): ProjectAssignment {
+  const known = new Set<string>()
+  for (const value of knownProjects) {
+    const key = normalizeProject(value)
+    if (key !== undefined) known.add(key)
+  }
+  for (const memory of memories) {
+    const key = normalizeProject(memory.project)
+    if (key !== undefined) known.add(key)
+  }
+  let changed = false
+  const bySession = memories.map(memory => {
+    const original = normalizeProject(memory.project)
+    if (original !== undefined) {
+      if (original === memory.project) return memory
+      changed = true
+      return { ...memory, project: original }
+    }
+    if (memory.source === 'manual' || memory.session === undefined) return memory
+    const mapped = normalizeProject(sessionProjects.get(memory.session))
+    if (mapped === undefined) return memory
+    changed = true
+    return { ...memory, project: mapped }
+  })
+  const byTag = bySession.map(memory => {
+    if (memory.source === 'manual' || memory.project !== undefined) return memory
+    const match = memory.tags.map(normalizeProject).find(key => key !== undefined && known.has(key))
+    if (match === undefined) return memory
+    changed = true
+    return { ...memory, project: match }
+  })
+  const stats = new Map<string, Map<string, number>>()
+  for (const memory of byTag) {
+    const project = normalizeProject(memory.project)
+    if (project === undefined) continue
+    for (const tag of memory.tags) {
+      const key = normalizeProject(tag)
+      if (key === undefined) continue
+      const counts = stats.get(key) ?? new Map<string, number>()
+      counts.set(project, (counts.get(project) ?? 0) + 1)
+      stats.set(key, counts)
+    }
+  }
+  const final = byTag.map(memory => {
+    if (memory.source === 'manual' || memory.project !== undefined) return memory
+    const scores = new Map<string, number>()
+    for (const tag of memory.tags) {
+      const key = normalizeProject(tag)
+      const counts = key === undefined ? undefined : stats.get(key)
+      if (counts === undefined) continue
+      const total = [...counts.values()].reduce((sum, count) => sum + count, 0)
+      if (total === 0) continue
+      for (const [project, count] of counts) scores.set(project, (scores.get(project) ?? 0) + count / total)
+    }
+    const total = [...scores.values()].reduce((sum, score) => sum + score, 0)
+    const best = [...scores.entries()].sort((left, right) => right[1] - left[1])[0]
+    if (best === undefined || total === 0 || best[1] / total < 0.6) return memory
+    changed = true
+    return { ...memory, project: best[0] }
+  })
+  return { memories: final, changed }
 }
