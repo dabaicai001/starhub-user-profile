@@ -13,6 +13,8 @@ import style from './settings.module.css'
 
 const HISTORY_URL = '/starhub-user-profile/history'
 const LEARNING_URL = '/starhub-user-profile/learning'
+/** Long memory stores render in pages so opening Settings stays responsive. */
+const MEMORY_PAGE = 40
 
 interface LearningStatus {
   state: 'idle' | 'running' | 'done' | 'skipped' | 'failed'
@@ -91,6 +93,7 @@ function Settings({ form, language }: SettingsProps) {
   const [learning, setLearning] = useState<LearningStatus>()
   const [memoryQuery, setMemoryQuery] = useState('')
   const [memoryTier, setMemoryTier] = useState<MemoryTier | 'all'>('all')
+  const [memoryLimit, setMemoryLimit] = useState(MEMORY_PAGE)
   const [memoryDraft, setMemoryDraft] = useState<{ text: string; kind: MemoryKind }>()
   const draftInput = useRef<HTMLInputElement>(null)
   const draftOpen = draft !== undefined
@@ -120,6 +123,7 @@ function Settings({ form, language }: SettingsProps) {
   }, [])
 
   useEffect(() => { void readJob() }, [readJob])
+  useEffect(() => { setMemoryLimit(MEMORY_PAGE) }, [memoryQuery, memoryTier])
   const running = job?.state === 'running'
   useEffect(() => {
     if (!running) return
@@ -138,6 +142,7 @@ function Settings({ form, language }: SettingsProps) {
   const visibleMemories = memories
     .filter(memory => memoryTier === 'all' || tierOf(memory) === memoryTier)
     .filter(memory => normalizedQuery === '' || `${memory.text} ${memory.tags.join(' ')}`.toLowerCase().includes(normalizedQuery))
+  const shownMemories = visibleMemories.slice(0, memoryLimit)
   const learningText = learning === undefined || learning.state === 'idle'
     ? copy.learningIdle
     : learning.state === 'running'
@@ -383,7 +388,7 @@ function Settings({ form, language }: SettingsProps) {
           <p className={style.muted}>{copy.memoryEmptyHint}</p>
         </div>
         : <ul className={style.traits}>
-          {visibleMemories.map(memory => <li key={memory.id}>
+          {shownMemories.map(memory => <li key={memory.id}>
             <div className={style.traitBody}>
               <p>{memory.text}</p>
               <div className={style.traitMeta}>
@@ -409,6 +414,11 @@ function Settings({ form, language }: SettingsProps) {
             </div>
           </li>)}
         </ul>}
+      {visibleMemories.length > memoryLimit && <div className={style.historyActions}>
+        <button type="button" className={style.button} onClick={() => setMemoryLimit(limit => limit + MEMORY_PAGE)}>
+          {copy.memoryShowMore(visibleMemories.length - memoryLimit)}
+        </button>
+      </div>}
     </section>
 
     <details className={style.preview}>

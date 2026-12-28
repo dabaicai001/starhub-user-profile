@@ -20,13 +20,13 @@
 
 | 级别 | 内容 | 现有载体 | 注入策略 | 每轮预算 | 生命周期 |
 | --- | --- | --- | --- | --- | --- |
-| Procedural | 回复方式、协作习惯、决策偏好（「先给结论」「统一用 pnpm」） | 画像 `traits`（维度 communication / learning / collaboration / workflow / decision） | **每轮全量注入** | 1600 字符 | 长期；明确表达即时生效，观察先候选 |
-| Semantic | 项目技术栈、服务器角色、环境约定、已定决策 | `memories` 中 fact / preference / project / server | 按当前消息检索，命中才注入 | 4 条 / 700 字符 | 长期；同义合并，超过 60 条压缩到 40 |
-| Episodic | 「某次做了什么、结果如何」的经历 | 新增（`memories` 中 `tier: 'episodic'`） | 话题相关时注入，明确标注可能过时 | 2 条 / 450 字符 | 120 天 TTL；按主题保留最近 2 条 |
+| Procedural | 回复方式、协作习惯、决策偏好（「先给结论」「统一用 pnpm」） | 画像 `traits`（维度 communication / learning / collaboration / workflow / decision） | **每轮全量注入**；高占用时收缩或停止 | 1200 → 3600 字符 | 长期；明确表达即时生效，观察先候选 |
+| Semantic | 项目技术栈、服务器角色、环境约定、已定决策 | `memories` 中 fact / preference / project / server | 按当前消息检索，命中才注入；必须共享词或命中标签 | 4 条 / 500 → 1200 字符 | 长期；同义合并，超过 60 条压缩到 40 |
+| Episodic | 「某次做了什么、结果如何」的经历 | 新增（`memories` 中 `tier: 'episodic'`） | 话题相关时注入，明确标注可能过时；高占用时停止 | 2 条 / 300 → 800 字符 | 120 天 TTL；按主题保留最近 2 条 |
 
 关于「用户偏好算语义还是程序」：LangMem 把 user preferences 归在 semantic 下，但 StarHub 的 traits 是**直接写成行为规则**注入的（`renderProfile` 的输出就是 system prompt 里的一段），因此这里归 procedural；semantic 只保留「关于用户/项目的事实」。这是有意的偏离，理由写在代码注释里。
 
-三类合计每轮注入上限约 2750 字符，仍小于当前画像 + 记忆的 2400 字符量级，不会把上下文重新撑起来。
+基础预算合计约 2000 字符、上限合计约 5600 字符（随窗口缩放）。每步再用 DSH 的 `tokenMeter.contextPressure()` 做占用保护：达到窗口的 65% 时只保留精简画像，达到 80% 时停止全部画像与记忆注入。
 
 ## 3. 数据模型（v3）
 
@@ -125,7 +125,7 @@ episodic:  同一套混合打分，额外要求至少共享 1 个 token，
 2. `tier` 缺失时按 `kind` 推断，未知 `kind` 仍被拒绝。
 3. 跨级去重：同文本 semantic + episodic 只留 semantic。
 4. 检索分层：只命中 episodic 的查询不注入 semantic；过期 episodic 不注入。
-5. 预算：semantic 4 / 700、episodic 2 / 450 分别封顶，合计不超 2750。
+5. 预算：semantic 4 / 500、episodic 2 / 300 基础封顶，按窗口放大到 1200 / 800；高占用时按 65% / 80% 两档收缩。
 6. 归纳：episodic 超过 40 条时按主题保留最近 2 条，且不触碰 semantic。
 7. 解析：带 `tier` 的新契约、缺 `tier` 的旧契约、非法 `outcome` 三种输入。
 
@@ -142,5 +142,6 @@ episodic:  同一套混合打分，额外要求至少共享 1 个 token，
 - **P1（0.7.0，已完成）**：TTL 过滤、独立预算、设置页筛选与条目徽标。
 - **P2（0.8.0，已完成）**：经历按向量聚类折叠、设置页固定/取消固定（跳过 TTL 与淘汰）、混合向量检索、按模型上下文缩放预算、`unknown` 结果、候选晋升放宽到「同一观察出现两次」。
 - **P2.1（0.8.1，已完成）**：语义归纳改为分批 + 截断二分重试（原来的单次调用在 `max-tokens` 下整批失败），归纳解析不再共用提取契约的 8 条上限，固定/手工条目不再进入归纳，写回前校验 `editGeneration`。
+- **P2.2（0.9.0，已完成）**：每步按 DSH 0.4 的上下文压力收缩注入；提取调用只附带相关记忆；语义检索要求共享词或标签命中；设置页记忆列表分页。
 
 实现位置：`src/memory.ts`（schema 与检索）、`src/host/index.ts`（提取契约与注入）、`src/profile.ts`（version 与迁移）、`src/client/*`（分组 UI）。

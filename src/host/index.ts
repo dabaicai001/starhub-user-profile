@@ -43,6 +43,8 @@ type Pending = PendingSignal | PendingBootstrap
 
 interface Turn {
   summary: string
+  /** Small always-safe profile snapshot used when the session is under pressure. */
+  shortSummary: string
   generation: number | undefined
   signals: Signal[]
   /** Injection budgets for this turn, scaled by the model's context window. */
@@ -65,8 +67,31 @@ interface Budgets {
  * caps, so a small model is never crowded out and a huge one is not left with a
  * needlessly thin memory block (the Letta core-block / mem0 top-k shape).
  */
-const BASE_BUDGETS: Budgets = { profile: 1_600, semantic: 700, episodic: 450 }
-const MAX_BUDGETS: Budgets = { profile: 6_000, semantic: 2_400, episodic: 1_600 }
+const BASE_BUDGETS: Budgets = { profile: 1_200, semantic: 500, episodic: 300 }
+const MAX_BUDGETS: Budgets = { profile: 3_600, semantic: 1_200, episodic: 800 }
+/**
+ * At these fractions of the model window, optional context starts costing the
+ * conversation more than it contributes. DSH's own output-cap reserve is about
+ * 32k tokens, and its character-based token estimate undercounts Chinese; a
+ * plugin that keeps injecting several KB at 70% occupancy can be the difference
+ * between a working turn and a provider `context length exceeded` rejection.
+ */
+const SHORT_PROFILE_PRESSURE = 0.65
+const SILENT_PRESSURE = 0.8
+const SHORT_PROFILE_BUDGET = 450
+/** How many relevant stored memories to show the extraction model. */
+const EXTRACTION_KNOWN_SEMANTIC = 16
+const EXTRACTION_KNOWN_EPISODIC = 8
+
+export interface ContextPressure {
+  pressureTokens?: number
+  projectedTokens?: number
+  contextWindow?: number
+}
+
+interface TokenMeter {
+  contextPressure(session: Session): ContextPressure | undefined
+}
 
 /** Scale one block budget by the model window, clamped between base and cap. */
 function budgetFor(base: number, cap: number, contextWindow: number | undefined, ratio: number): number {
@@ -80,6 +105,26 @@ function budgetsFor(contextWindow: number | undefined): Budgets {
     semantic: budgetFor(BASE_BUDGETS.semantic, MAX_BUDGETS.semantic, contextWindow, 0.003),
     episodic: budgetFor(BASE_BUDGETS.episodic, MAX_BUDGETS.episodic, contextWindow, 0.002),
   }
+}
+
+/**
+ * Stored memories worth showing the extraction model for one turn. Sending the
+ * whole store made each extraction call grow with the store; retrieval keeps it
+ * bounded and focused, while upsert still deduplicates against every entry.
+ * @param memories - complete stored memory list.
+ * @param material - this turn's authored text and answer.
+ * @param now - clock for episode age filtering.
+ * @returns at most the semantic and episodic matches for the material.
+ */
+export function memoriesForExtraction(
+  memories: readonly Memory[],
+  material: string,
+  now = Date.now(),
+): Memory[] {
+  return [
+    ...rankMemories(memories, material, EXTRACTION_KNOWN_SEMANTIC),
+    ...rankEpisodes(memories, material, now, EXTRACTION_KNOWN_EPISODIC),
+  ]
 }
 
 /** Split a list into consecutive slices of at most `size` items. */
@@ -195,6 +240,36 @@ export function apply(ctx: Context, config: ConfigValues): void {
   const initializedSessions = new WeakSet<Session>()
   /** Latest authored user text per session: the retrieval query for memories. */
   const lastUser = new WeakMap<Session, string>()
+
+  /**
+   * Current context pressure as a fraction of the model window, from DSH's
+   * replay-aware token meter. Undefined when the composition has no meter or no
+   * provider-reported usage yet; callers then keep the normal budgets.
+   */
+  function pressureRatio(session: Session): number | undefined {
+    const accessor = (ctx as unknown as { get?: (name: string) => unknown }).get
+    if (typeof accessor !== 'function') return undefined
+    let meter: TokenMeter | undefined
+    try {
+      const service = accessor.call(ctx, 'tokenMeter')
+      if (service !== null && typeof service === 'object' &&
+        typeof (service as TokenMeter).contextPressure === 'function') meter = service as TokenMeter
+    } catch {
+      return undefined
+    }
+    if (meter === undefined) return undefined
+    let pressure: ContextPressure | undefined
+    try {
+      pressure = meter.contextPressure(session)
+    } catch {
+      return undefined
+    }
+    const tokens = Math.max(pressure?.pressureTokens ?? 0, pressure?.projectedTokens ?? 0)
+    const window = pressure?.contextWindow
+    if (!(tokens > 0) || window === undefined || !(window > 0)) return undefined
+    return tokens / window
+  }
+
   let pending: Pending[] = []
   let timer: ReturnType<typeof setTimeout> | undefined
   let active: { controller: AbortController; generation: number } | undefined
@@ -313,7 +388,12 @@ export function apply(ctx: Context, config: ConfigValues): void {
         learningStatus = { state: 'skipped', at: Date.now(), added: 0, reason: 'edited' }
         return
       }
-      const known = (profile.memories ?? []).map(({ text, kind, score }) => ({ text, kind, score }))
+      // Send only memories related to this turn's material. Sending the whole
+      // store made every extraction call grow with the store (hundreds of
+      // entries, tens of thousands of tokens) until a provider rejected it as
+      // context overflow. Upsert still deduplicates against the full store.
+      const related = memoriesForExtraction(profile.memories ?? [], next.text)
+      const known = related.map(({ text, kind, score }) => ({ text, kind, score }))
       const answer = await complete(ctx, next.route, MEMORY_INSTRUCTION, { memories: known, material: next.text },
         signal, NAMESPACE, undefined, next.sessionId)
       if (answer.text === '') {
@@ -472,7 +552,15 @@ export function apply(ctx: Context, config: ConfigValues): void {
     name: NAMESPACE,
     order: 60,
     interpolate: false,
-    text: ({ agent }) => agent ? turns.get(agent.session)?.summary ?? '' : '',
+    text: ({ agent }) => {
+      if (!agent) return ''
+      const turn = turns.get(agent.session)
+      if (turn === undefined) return ''
+      const pressure = pressureRatio(agent.session)
+      if (pressure !== undefined && pressure >= SILENT_PRESSURE) return ''
+      if (pressure !== undefined && pressure >= SHORT_PROFILE_PRESSURE) return turn.shortSummary
+      return turn.summary
+    },
   }), 'user profile context')
 
   // Memories are retrieved per message, so they only enter the prompt when the
@@ -489,6 +577,8 @@ export function apply(ctx: Context, config: ConfigValues): void {
       if (!profile?.enabled) return ''
       const query = lastUser.get(agent.session)
       if (query === undefined) return ''
+      const pressure = pressureRatio(agent.session)
+      if (pressure !== undefined && pressure >= SHORT_PROFILE_PRESSURE) return ''
       const turnBudgets = budgets.get(agent.session) ?? BASE_BUDGETS
       return renderMemories(rankMemories(decodeMemories(profile.memories), query), turnBudgets.semantic)
     },
@@ -504,6 +594,8 @@ export function apply(ctx: Context, config: ConfigValues): void {
       if (!profile?.enabled) return ''
       const query = lastUser.get(agent.session)
       if (query === undefined) return ''
+      const pressure = pressureRatio(agent.session)
+      if (pressure !== undefined && pressure >= SHORT_PROFILE_PRESSURE) return ''
       const turnBudgets = budgets.get(agent.session) ?? BASE_BUDGETS
       return renderEpisodes(rankEpisodes(decodeMemories(profile.memories), query), Date.now(), turnBudgets.episodic)
     },
@@ -562,6 +654,7 @@ export function apply(ctx: Context, config: ConfigValues): void {
       budgets.set(session, turnBudgets)
       turns.set(session, {
         summary: renderProfile(profile, turnBudgets.profile),
+        shortSummary: renderProfile(profile, Math.min(turnBudgets.profile, SHORT_PROFILE_BUDGET)),
         generation: profile?.autoLearn ? profile.editGeneration : undefined,
         signals: [],
         budgets: turnBudgets,

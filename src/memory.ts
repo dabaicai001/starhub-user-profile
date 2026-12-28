@@ -261,8 +261,13 @@ export function rankMemories(
   return fusedScores(active, query).map(entry => {
     const age = Date.now() - entry.memory.updatedAt
     const recency = age < 7 * 24 * 3_600_000 ? 1.1 : age < 30 * 24 * 3_600_000 ? 1.03 : 1
-    return { memory: entry.memory, score: entry.score * (1 + (entry.memory.score - 3) * 0.05) * recency }
-  }).filter(entry => entry.score >= INJECT_THRESHOLD)
+    return {
+      memory: entry.memory,
+      shared: entry.shared,
+      entity: entry.entity,
+      score: entry.score * (1 + (entry.memory.score - 3) * 0.05) * recency,
+    }
+  }).filter(entry => (entry.shared >= 1 || entry.entity > 0) && entry.score >= INJECT_THRESHOLD)
     .sort((left, right) => right.score - left.score)
     .slice(0, limit)
     .map(entry => entry.memory)
