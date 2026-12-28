@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createHash } from 'node:crypto'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { apply } from '../src/host/index.ts'
+import { projectForCwd } from '../src/host/project.ts'
 import {
   applyCompaction, assignProjects, mergeEpisodes, projectOfCwd, scopeMemories, tierOf, upsertMemory,
 } from '../src/memory.ts'
@@ -80,12 +84,44 @@ test('a project key comes from the session cwd and scopes retrieval to that proj
   const flowra = memory('flowra 同步', { project: 'flowra', kind: 'project' })
   const manual = memory('手工全局约定', { source: 'manual' })
   const cross = memory('mall_server 价格规则', { project: 'ironman', tags: ['mall_server'] })
-  const all = [starhub, ironman, flowra, manual, cross]
+  const plainTag = memory('api 技术标签记忆', { project: 'payments', tags: ['api'] })
+  const unattributed = memory('尚未回填的旧记忆')
+  const all = [starhub, ironman, flowra, manual, cross, plainTag, unattributed]
 
   assert.deepEqual(scopeMemories(all, 'starhub').map(item => item.text), ['StarHub 检索', '手工全局约定'])
   assert.deepEqual(scopeMemories(all, 'mall_server').map(item => item.text), ['手工全局约定', 'mall_server 价格规则'])
-  assert.deepEqual(scopeMemories(all, 'flowra-f14base').map(item => item.text), ['flowra 同步', '手工全局约定'])
-  assert.equal(scopeMemories(all, undefined).length, 5)
+  // A sibling repository name is not the same project; prefix guesses are not used.
+  assert.deepEqual(scopeMemories(all, 'starhub-user-profile').map(item => item.text), ['手工全局约定'])
+  assert.deepEqual(scopeMemories(all, 'api-gateway').map(item => item.text), ['手工全局约定'],
+    'ordinary tags must not prefix-match a project name')
+  assert.deepEqual(scopeMemories(all, 'flowra').map(item => item.text), ['flowra 同步', '手工全局约定'])
+  // Without a project only profile-wide and not-yet-attributed entries remain.
+  assert.deepEqual(scopeMemories(all, undefined).map(item => item.text), ['手工全局约定', '尚未回填的旧记忆'])
+})
+
+test('git worktrees and nested directories resolve to the main repository', () => {
+  const root = mkdtempSync(join(tmpdir(), 'starhub-project-'))
+  try {
+    const main = join(root, 'main-repo')
+    mkdirSync(join(main, '.git'), { recursive: true })
+    mkdirSync(join(main, 'src', 'deep'), { recursive: true })
+    assert.equal(projectForCwd(join(main, 'src', 'deep')), 'main-repo')
+
+    const worktree = join(root, 'feature-wt')
+    mkdirSync(worktree, { recursive: true })
+    const worktreeGit = join(main, '.git', 'worktrees', 'feature-wt')
+    mkdirSync(worktreeGit, { recursive: true })
+    writeFileSync(join(worktreeGit, 'commondir'), '../..\n')
+    writeFileSync(join(worktree, '.git'), `gitdir: ${worktreeGit}\n`)
+    assert.equal(projectForCwd(worktree), 'main-repo')
+
+    const sibling = join(root, 'main-repo-client')
+    mkdirSync(join(sibling, '.git'), { recursive: true })
+    assert.equal(projectForCwd(sibling), 'main-repo-client')
+    assert.notEqual(projectForCwd(sibling), projectForCwd(main))
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
 })
 
 test('upsert, episode folding and compaction preserve project boundaries', () => {
@@ -124,6 +160,11 @@ test('upsert, episode folding and compaction preserve project boundaries', () =>
   const folded = mergeEpisodes([first, twin])
   assert.equal(folded.length, 1)
   assert.equal(folded[0]?.project, 'starhub')
+  const unknown = [
+    memory('未知项目经历甲', { tier: 'episodic', kind: 'task', occurredAt: Date.now() }),
+    memory('未知项目经历乙', { tier: 'episodic', kind: 'task', occurredAt: Date.now() }),
+  ]
+  assert.equal(mergeEpisodes(unknown).length, 2, 'unattributed experiences are never folded together')
 
   const compacted = applyCompaction(
     [memory('alpha 一条', { project: 'alpha' }), memory('alpha 二条', { project: 'alpha' })],
@@ -285,6 +326,63 @@ test('legacy memories receive their session project on startup', async () => {
   assert.equal(saved.memories.find(item => item.id === manual.id)?.project, undefined)
 })
 
+test('a new live project retries an inconclusive legacy backfill', async () => {
+  const legacy = memory('只带会话哈希的旧记忆', { session: hashSession('target-session') })
+  const state = documentState(profileWith([legacy]))
+  let records = [{ header: { id: 'other-session', cwd: 'D:\\other' } }]
+  let scans = 0
+  const sessionQuery = {
+    listSessions: async () => {
+      scans += 1
+      return records
+    },
+  }
+  const events = listenHandlers()
+  const live = { id: 'live-session', header: { origin: 'user', cwd: 'D:\\flowra' } }
+  const ctx = {
+    get: () => undefined,
+    inject: (services: string[], callback: (child: unknown) => void) => {
+      if (!Array.isArray(services) || services.includes('webServer')) return
+      if (services.includes('sessionQuery')) callback({ sessionQuery })
+    },
+    effect: (run: () => unknown) => { run(); return () => {} },
+    on: events.on,
+    settings: {
+      writable: true,
+      describe: () => [{ ns: NAMESPACE, revision: state.revision, value: { document: state.document } }],
+      update: async (_ns: string, patch: { document: string }) => {
+        state.document = patch.document
+        state.revision += 1
+        return true
+      },
+      configure: () => () => {},
+    },
+    fiber: undefined,
+    systemPrompt: { context: () => () => {} },
+    agents: { withoutInitiator: (run: () => Promise<void>) => run(), get: () => undefined },
+    llm: { resolveModelInfo: async () => ({ context: { contextWindow: 1_000_000 } }) },
+  }
+  runApply(ctx as never, { document: { get: () => state.document } })
+
+  const firstScan = Date.now() + 1_000
+  while (Date.now() < firstScan && scans === 0) await delay(5)
+  await delay(30)
+  assert.equal(decodeProfile(state.document)?.memories[0]?.project, undefined,
+    'the first inconclusive scan leaves the memory unattributed')
+
+  records = [...records, { header: { id: 'target-session', cwd: 'D:\\flowra' } }]
+  events.emit(live, { type: 'turn/start' })
+  const deadline = Date.now() + 1_000
+  while (Date.now() < deadline &&
+    decodeProfile(state.document)?.memories.find(item => item.id === legacy.id)?.project === undefined) {
+    await delay(10)
+  }
+  const saved = decodeProfile(state.document)
+  assert.ok(saved)
+  assert.equal(saved.memories.find(item => item.id === legacy.id)?.project, 'flowra')
+  assert.ok(scans >= 2, `expected a retry scan once a new project appeared, saw ${scans}`)
+})
+
 test('new extraction memories inherit the project and only see that project as known', async () => {
   const existingStarhub = memory('StarHub 现有记忆：检索使用 BM25', { project: 'starhub' })
   const existingIronman = memory('ironman 现有记忆：检索使用 BM25', { project: 'ironman' })
@@ -354,6 +452,8 @@ test('semantic compaction groups calls and results by project', async () => {
   const memories = [
     ...Array.from({ length: 30 }, (_, index) => memory(`alpha 事实 ${index}`, { project: 'alpha', kind: 'project' })),
     ...Array.from({ length: 30 }, (_, index) => memory(`beta 事实 ${index}`, { project: 'beta', kind: 'project' })),
+    memory('campaign 事实 0，尚未回填'),
+    memory('campaign 事实 1，尚未回填'),
   ]
   const state = documentState(profileWith(memories))
   const routes = new Map<string, (request: IncomingMessage, response: ServerResponse) => Promise<void>>()
@@ -433,7 +533,9 @@ test('semantic compaction groups calls and results by project', async () => {
   assert.ok(semantic.length <= 40)
   assert.equal(semantic.filter(item => item.project === 'alpha').length, 2)
   assert.equal(semantic.filter(item => item.project === 'beta').length, 2)
-  assert.equal(semantic.length, 4)
+  assert.equal(semantic.filter(item => item.project === undefined).length, 2,
+    'unattributed entries are left untouched until the backfill')
+  assert.equal(semantic.length, 6)
 
   assert.equal(payloads.length, 4, 'one call per project chunk')
   for (const payload of payloads) {

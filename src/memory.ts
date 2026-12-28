@@ -125,30 +125,24 @@ export function projectOfCwd(cwd: string | undefined): string | undefined {
 }
 
 /**
- * Whether a stored project key or tag names the current project. A worktree or
- * sibling directory such as `flowra-f14base` also counts as `flowra`.
- */
-function namesProject(value: string, project: string): boolean {
-  const key = normalizeProject(value)
-  if (key === undefined) return false
-  return key === project || project.startsWith(`${key}-`) || project.startsWith(`${key}_`)
-}
-
-/**
- * Keep the memories visible in one workspace project: entries assigned to the
- * project, entries tagged with its name, and profile-wide (unassigned/manual)
- * entries. When the session has no project, every entry is returned.
+ * Keep the memories visible in one workspace project: entries assigned to that
+ * exact project, entries explicitly tagged with its name, and manual entries
+ * (which are profile-wide). Other projects' entries and unassigned observed
+ * entries (legacy data still waiting for its backfill) are hidden. A session
+ * with no project only sees unassigned/manual entries, never other projects.
  * @param memories - stored entries.
  * @param project - current session project key.
  * @returns a new array with only the eligible entries.
  */
 export function scopeMemories(memories: readonly Memory[], project: string | undefined): Memory[] {
   const key = normalizeProject(project)
-  if (key === undefined) return [...memories]
-  return memories.filter(memory =>
-    memory.project === undefined ||
-    namesProject(memory.project, key) ||
-    memory.tags.some(tag => namesProject(tag, key)))
+  if (key === undefined) return memories.filter(memory => normalizeProject(memory.project) === undefined)
+  return memories.filter(memory => {
+    const owner = normalizeProject(memory.project)
+    if (owner === key) return true
+    if (owner === undefined && memory.source === 'manual') return true
+    return memory.tags.some(tag => normalizeProject(tag) === key)
+  })
 }
 
 /** A model-proposed memory before it owns an id and timestamps. */
@@ -457,7 +451,10 @@ export function mergeEpisodes(memories: readonly Memory[], threshold = 0.82): Me
   // adding a project key to an older experience would make it unreachable there.
   const byProject = new Map<string, Memory[]>()
   for (const episode of episodes) {
-    const key = normalizeProject(episode.project) ?? ''
+    const key = normalizeProject(episode.project)
+    // An unattributed legacy entry may belong to any project; never fold it
+    // together with another one until the backfill has assigned it.
+    if (key === undefined) continue
     const group = byProject.get(key) ?? []
     group.push(episode)
     byProject.set(key, group)

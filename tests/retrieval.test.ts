@@ -84,10 +84,10 @@ test('pinned experiences survive the TTL and the cap', () => {
 
 test('repeated experiences are folded into the newest entry', () => {
   const older = memory('给订单查询加了联合索引', {
-    tier: 'episodic', kind: 'task', occurredAt: Date.now() - 3 * DAY, outcome: 'unknown', tags: ['订单'],
+    tier: 'episodic', kind: 'task', project: 'test-project', occurredAt: Date.now() - 3 * DAY, outcome: 'unknown', tags: ['订单'],
   })
   const newer = memory('给订单查询加了联合索引。', {
-    tier: 'episodic', kind: 'task', occurredAt: Date.now() - DAY, outcome: 'done', tags: ['索引'],
+    tier: 'episodic', kind: 'task', project: 'test-project', occurredAt: Date.now() - DAY, outcome: 'done', tags: ['索引'],
   })
   const merged = mergeEpisodes([older, newer])
   assert.equal(merged.length, 1)

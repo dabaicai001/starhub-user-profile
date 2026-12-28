@@ -16,11 +16,12 @@ import type { Signal } from './learning.ts'
 import { installHistory } from './history.ts'
 import { complete } from './model.ts'
 import type { Route } from './model.ts'
+import { projectForCwd } from './project.ts'
 import { installSshSummary, SSH_SUMMARY_SERVICE } from './ssh.ts'
 import {
   applyCompaction, assignProjects, decodeMemories, EPISODE_MERGE_AT, MEMORY_COMPACT_AT, MEMORY_COMPACT_TO, mergeEpisodes,
-  normalizeProject, parseCompactMemories, parseMemories, projectOfCwd, rankEpisodes, rankMemories, renderEpisodes,
-  renderMemories, scopeMemories, tierOf, trimMemories, upsertMemory,
+  normalizeProject, parseCompactMemories, parseMemories, rankEpisodes, rankMemories, renderEpisodes, renderMemories,
+  scopeMemories, tierOf, trimMemories, upsertMemory,
 } from '../memory.ts'
 import type { Memory, MemoryProposal } from '../memory.ts'
 
@@ -84,6 +85,8 @@ const SHORT_PROFILE_BUDGET = 450
 /** How many relevant stored memories to show the extraction model. */
 const EXTRACTION_KNOWN_SEMANTIC = 16
 const EXTRACTION_KNOWN_EPISODIC = 8
+/** Re-scan legacy memories this often when the evidence did not change. */
+const BACKFILL_RETRY_MS = 60_000
 
 export interface ContextPressure {
   pressureTokens?: number
@@ -310,10 +313,27 @@ export function apply(ctx: Context, config: ConfigValues): void {
   /** Session query available in this composition; used only to attribute legacy memories. */
   let sessionQuery: SessionLister | undefined
   let backfillController: AbortController | undefined
-  /** Unassigned-memory signature already scanned, so a no-op backfill is not retried. */
+  /** Evidence signature of the last scan, so an unchanged no-op is not retried immediately. */
   let backfillSignature: string | undefined
+  let backfillCheckedAt = 0
+  /** Projects seen on live sessions; a new one invalidates the cached scan. */
+  const seenProjects = new Set<string>()
 
   const read = () => decodeProfile(config.document.get())
+  /** Pending legacy entries plus the projects we have seen; changes force a retry. */
+  function backfillSignatureOf(memories: readonly Memory[]): string {
+    const pending = memories
+      .filter(memory => memory.source !== 'manual' && normalizeProject(memory.project) === undefined)
+      .map(memory => `${memory.id}:${memory.tags.map(tag => normalizeProject(tag) ?? '').sort().join(',')}`)
+      .join(';')
+    return `${pending}|${[...seenProjects].sort().join(',')}`
+  }
+  /** Resolve a live session's project and remember it as backfill evidence. */
+  function rememberSession(session: Session): string | undefined {
+    const project = projectForCwd(session.header.cwd)
+    if (project !== undefined) seenProjects.add(project)
+    return project
+  }
   /**
    * Give memories written before project scoping their project. The session
    * header holds the cwd, so a memory's hashed session id maps back to the
@@ -325,23 +345,19 @@ export function apply(ctx: Context, config: ConfigValues): void {
     if (disposed || backfillController !== undefined || sessionQuery === undefined) return
     const before = read()
     if (before === undefined) return
-    const pending = before.memories.filter(memory => memory.source !== 'manual' && memory.project === undefined)
-    if (pending.length === 0) return
-    const signature = pending.map(memory => memory.id).join(',')
-    if (signature === backfillSignature) return
+    if (!before.memories.some(memory => memory.source !== 'manual' && normalizeProject(memory.project) === undefined)) return
+    const signature = backfillSignatureOf(before.memories)
+    if (signature === backfillSignature && Date.now() - backfillCheckedAt < BACKFILL_RETRY_MS) return
     const controller = new AbortController()
     backfillController = controller
     try {
       const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)])
       const records = await sessionQuery.listSessions(signal)
       if (signal.aborted || disposed) return
-      // An empty store at startup may mean the session index is not ready yet;
-      // leave the signature unset so the next turn retries the attribution.
-      if (records.length === 0) return
       const sessionProjects = new Map<string, string>()
       const knownProjects = new Set<string>()
       for (const record of records) {
-        const project = projectOfCwd(record.header.cwd)
+        const project = projectForCwd(record.header.cwd)
         if (project === undefined) continue
         knownProjects.add(project)
         sessionProjects.set(createHash('sha256').update(record.header.id).digest('hex'), project)
@@ -349,6 +365,7 @@ export function apply(ctx: Context, config: ConfigValues): void {
       const initial = assignProjects(before.memories, sessionProjects, knownProjects)
       if (!initial.changed) {
         backfillSignature = signature
+        backfillCheckedAt = Date.now()
         return
       }
       const latest = read()
@@ -360,9 +377,8 @@ export function apply(ctx: Context, config: ConfigValues): void {
       await ctx.settings.update(NAMESPACE, {
         document: JSON.stringify({ ...latest, memories: assigned.memories }),
       }, descriptor.revision)
-      backfillSignature = assigned.memories
-        .filter(memory => memory.source !== 'manual' && memory.project === undefined)
-        .map(memory => memory.id).join(',')
+      backfillSignature = backfillSignatureOf(assigned.memories)
+      backfillCheckedAt = Date.now()
     } catch (error: unknown) {
       if (!controller.signal.aborted && !disposed) {
         console.warn(`[starhub-user-profile] Memory project backfill skipped: ${failure(error)}`)
@@ -442,7 +458,7 @@ export function apply(ctx: Context, config: ConfigValues): void {
       .filter((part): part is string => typeof part === 'string' && part !== '')
       .join('\n---\n')
     if (material.length < 40) return
-    const project = projectOfCwd(session.header.cwd)
+    const project = rememberSession(session)
     memoryQueue.push({
       text: material.slice(0, MEMORY_MATERIAL_CHARS * 2),
       session: createHash('sha256').update(session.id).digest('hex'),
@@ -504,7 +520,19 @@ export function apply(ctx: Context, config: ConfigValues): void {
         console.warn(`[starhub-user-profile] Memory answer was not usable (finish=${answer.finish}, ${answer.text.length} chars).`)
         return
       }
-      let memories = profile.memories ?? []
+      // The backfill or a manual edit may have written while the model call was
+      // in flight. Apply the proposals to the latest document (generation still
+      // guards user edits) so those changes survive this write.
+      const latest = read()
+      if (!latest?.enabled) {
+        learningStatus = { state: 'skipped', at: Date.now(), added: 0, reason: 'disabled' }
+        return
+      }
+      if (latest.editGeneration !== profile.editGeneration) {
+        learningStatus = { state: 'skipped', at: Date.now(), added: 0, reason: 'edited' }
+        return
+      }
+      let memories = latest.memories ?? []
       for (const proposal of proposals) memories = upsertMemory(memories, proposal, next.session, 'observed', next.project)
       // Repeated experiences are folded together instead of stacking one line per
       // occurrence (mem0 / Graphiti merge equivalent statements); pinned entries
@@ -512,7 +540,11 @@ export function apply(ctx: Context, config: ConfigValues): void {
       const liveEpisodes = memories.filter(memory =>
         tierOf(memory) === 'episodic' && memory.archived !== true && memory.pinned !== true).length
       if (liveEpisodes > EPISODE_MERGE_AT) memories = mergeEpisodes(memories)
-      await ctx.settings.update(NAMESPACE, { document: JSON.stringify({ ...profile, memories }) }, descriptor.revision)
+      const freshDescriptor = ctx.settings.describe().find(entry => entry.ns === NAMESPACE)
+      if (freshDescriptor === undefined) return
+      await ctx.settings.update(NAMESPACE, {
+        document: JSON.stringify({ ...latest, memories }),
+      }, freshDescriptor.revision)
       learningStatus = { state: 'done', at: Date.now(), added: proposals.length }
       // Growth control: once the semantic store passes its budget, fold it back
       // down so retrieval stays cheap and the profile document stays small.
@@ -583,8 +615,12 @@ export function apply(ctx: Context, config: ConfigValues): void {
         return
       }
       if (!manual && Date.now() < nextCompactAt) return
-      const kept = current.filter(memory => memory.pinned === true || memory.source === 'manual')
-      const target = current.filter(memory => memory.pinned !== true && memory.source !== 'manual')
+      // Unassigned entries may belong to any project and wait for the backfill;
+      // leave them untouched instead of letting them share a compaction group.
+      const kept = current.filter(memory => memory.pinned === true || memory.source === 'manual' ||
+        normalizeProject(memory.project) === undefined)
+      const target = current.filter(memory => memory.pinned !== true && memory.source !== 'manual' &&
+        normalizeProject(memory.project) !== undefined)
       if (target.length === 0) {
         if (manual && learningStatus.state === 'running') {
           learningStatus = {
@@ -648,8 +684,19 @@ export function apply(ctx: Context, config: ConfigValues): void {
         return
       }
       const episodes = all.filter(memory => tierOf(memory) === 'episodic')
+      // The backfill and a new extraction may have written while the model calls
+      // were in flight; those changes do not bump editGeneration. Keep entries
+      // added meanwhile, and adopt project fields assigned to our older copies.
+      const originalIds = new Set(all.map(memory => memory.id))
+      const latestById = new Map(latest.memories.map(memory => [memory.id, memory]))
+      const carried = [...merged, ...kept, ...episodes].map(memory => {
+        if (normalizeProject(memory.project) !== undefined) return memory
+        const project = latestById.get(memory.id)?.project
+        return project === undefined ? memory : { ...memory, project }
+      })
+      const addedMeanwhile = latest.memories.filter(memory => !originalIds.has(memory.id))
       await ctx.settings.update(NAMESPACE, {
-        document: JSON.stringify({ ...latest, memories: trimMemories([...merged, ...kept, ...episodes]) }),
+        document: JSON.stringify({ ...latest, memories: trimMemories([...carried, ...addedMeanwhile]) }),
       }, descriptor.revision)
       // A truncated chunk means this route's budget is too tight for the batch:
       // retry later instead of paying for the same split on every write.
@@ -742,7 +789,7 @@ export function apply(ctx: Context, config: ConfigValues): void {
       const pressure = pressureRatio(agent.session)
       if (pressure !== undefined && pressure >= SHORT_PROFILE_PRESSURE) return ''
       const turnBudgets = budgets.get(agent.session) ?? BASE_BUDGETS
-      const candidates = scopeMemories(decodeMemories(profile.memories), projectOfCwd(agent.session.header.cwd))
+      const candidates = scopeMemories(decodeMemories(profile.memories), projectForCwd(agent.session.header.cwd))
       return renderMemories(rankMemories(candidates, query), turnBudgets.semantic)
     },
   }), 'user profile memory context')
@@ -760,7 +807,7 @@ export function apply(ctx: Context, config: ConfigValues): void {
       const pressure = pressureRatio(agent.session)
       if (pressure !== undefined && pressure >= SHORT_PROFILE_PRESSURE) return ''
       const turnBudgets = budgets.get(agent.session) ?? BASE_BUDGETS
-      const candidates = scopeMemories(decodeMemories(profile.memories), projectOfCwd(agent.session.header.cwd))
+      const candidates = scopeMemories(decodeMemories(profile.memories), projectForCwd(agent.session.header.cwd))
       return renderEpisodes(rankEpisodes(candidates, query), Date.now(), turnBudgets.episodic)
     },
   }), 'user profile episodic context')
@@ -870,6 +917,7 @@ export function apply(ctx: Context, config: ConfigValues): void {
   ctx.on('session/event', (session, event) => {
     if (session.header.origin === 'subagent') return
     if (event.type === 'turn/start') {
+      rememberSession(session)
       void ensureProjects()
       const profile = read()
       const model = ctx.agents.get(session.id)?.model.current()

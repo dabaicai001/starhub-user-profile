@@ -16,6 +16,7 @@ function profileWithManyMemories(count: number): Profile {
     memories: Array.from({ length: count }, (_, index) => ({
       ...manualMemory(`历史事实 ${index}，用于验证大规模整理`, 'fact'),
       source: 'observed' as const,
+      project: 'test-project',
     })),
   }
 }
